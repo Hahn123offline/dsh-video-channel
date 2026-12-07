@@ -223,3 +223,19 @@ test('rewriteRequestBody is a no-op when nothing matches', async () => {
   assert.equal(result.request.messages[0].content, 'plain question')
 })
 
+test('an @mention that cannot be attached leaves a note in place of the mention', async () => {
+  // The file-handle branch already left a visible note for dropped files; the
+  // @mention branch used to skip silently, so a dropped video was invisible.
+  const dir = await fsp.mkdtemp(join(tmpdir(), 'dvc-'))
+  const missing = join(dir, 'clip.mp4') // the directory exists, the file does not
+  const request = {
+    model: 'm',
+    messages: [{ role: 'user', content: `看看 @${missing} 是什么` }],
+  }
+  const result = await rewriteRequestBody(request, normalizeSettings({}, {}))
+  assert.equal(result.changed, true)
+  const text = JSON.stringify(request.messages[0].content)
+  assert.match(text, /file not found/)
+  assert.ok(!text.includes('"type":"video_url"'))
+})
+

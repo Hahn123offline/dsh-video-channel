@@ -114,6 +114,57 @@ test('an @path mention of a local video triggers rewriting too', async () => {
   }
 })
 
+test('a quoted @mention with spaces in the path is rewritten', async () => {
+  // DSH's reference syntax quotes paths that contain spaces. On the wire the
+  // body is JSON-escaped, which used to defeat the raw-body pre-filter for
+  // exactly this shape: `@\"path\"` missed the quoted branch, and the unquoted
+  // capture was cut at the first space of the filename.
+  const dir = await fsp.mkdtemp(join(tmpdir(), 'dvc quoted dir-'))
+  const file = join(dir, 'my clip.mp4')
+  await fsp.writeFile(file, SAMPLE)
+  const realFetch = globalThis.fetch
+  try {
+    const calls = captureFetch()
+    const restore = installFetchInterceptor(normalizeSettings({}, {}))
+    await globalThis.fetch('https://quoted-mention.test/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: `@"${file}" 这个视频是什么颜色` }] }),
+    })
+    const chatCall = calls.find((call) => call.init?.body !== undefined)
+    assert.ok(chatCall, 'chat request reached the transport')
+    const parts = JSON.parse(chatCall.init.body).messages[0].content
+    assert.ok(Array.isArray(parts))
+    const video = parts.find((part) => part.type === 'video_url')
+    assert.ok(video, 'video_url part present for a quoted, spaced path')
+    assert.equal(Buffer.from(video.video_url.url.split(',')[1], 'base64').toString('utf8'), SAMPLE.toString('utf8'))
+    restore()
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('an @mention over the inline limit leaves a visible note instead of passing silently', async () => {
+  const dir = await fsp.mkdtemp(join(tmpdir(), 'dvc note dir-'))
+  const file = join(dir, 'clip.mp4')
+  await fsp.writeFile(file, SAMPLE)
+  const realFetch = globalThis.fetch
+  try {
+    const calls = captureFetch()
+    const restore = installFetchInterceptor(normalizeSettings({ maxInlineBytes: 4 }, {}))
+    const body = JSON.stringify({ model: 'm', messages: [{ role: 'user', content: `@"${file}" 看看这个` }] })
+    await globalThis.fetch('https://oversize-mention.test/v1/chat/completions', { method: 'POST', body })
+    const chatCall = calls.find((call) => call.init?.body !== undefined)
+    assert.ok(chatCall, 'chat request reached the transport')
+    assert.notEqual(chatCall.init.body, body, 'the body was rewritten, not passed through untouched')
+    const text = JSON.stringify(JSON.parse(chatCall.init.body).messages[0].content)
+    assert.match(text, /exceeds the/)
+    assert.ok(!text.includes('"type":"video_url"'))
+    restore()
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
 test('the rewritten request carries a provenance note about sampling', async () => {
   const { file, sha } = await fixture()
   const realFetch = globalThis.fetch

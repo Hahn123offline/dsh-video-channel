@@ -242,7 +242,17 @@ async function rewriteMentionSegment(segment, info, settings, options, media) {
       continue
     }
     const result = await videoPartFor({ path: resolved, name: candidate }, settings, false)
-    if (result.part === undefined) continue
+    if (result.part === undefined) {
+      // A video mention we could not attach (missing file, oversize, unreadable):
+      // leave the visible note in its place, mirroring the file-handle branch, so
+      // a dropped file is never silent.
+      const before = segment.slice(last, match.index)
+      if (before.length > 0) parts.push({ type: 'text', text: before })
+      parts.push({ type: 'text', text: result.text })
+      last = match.index + match[0].length
+      changed = true
+      continue
+    }
     const before = segment.slice(last, match.index)
     if (before.length > 0) parts.push({ type: 'text', text: before })
     parts.push(result.part)
@@ -515,18 +525,23 @@ export function listen(server, settings) {
 }
 
 /**
- * Cheap pre-check before parsing a body: a file handle, or an `@path` mention
- * whose extension is a configured video format.
+ * Cheap raw-text pre-filter: decides whether parsing a body is worth it.
+ *
+ * The raw body is JSON-escaped (`\"` and `\\`), so mention/handle syntax cannot
+ * be matched reliably on it: a quoted `@"path"` arrives as `@\"path\"` (the
+ * escape backslash defeats the quoted branch), and an unquoted capture is cut
+ * at the first space — fatal for the space-containing filenames that DSH's
+ * `@"..."` reference syntax exists for. This filter therefore only looks for
+ * cheap signals (a handle phrase, or an `@` marker plus a configured video
+ * extension somewhere in the text); rewriteRequestBody on the decoded text
+ * makes the real decision and reports whether anything changed.
  */
-function looksLikeVideoBody(body, settings) {
+function maybeVideoBody(body, settings) {
   if (body.includes('verbatim read-only copy saved at')) return true
-  const mention = /@(?:"([^"\n]+)"|([^\s@]+))/g
-  let match
-  while ((match = mention.exec(body)) !== null) {
-    const raw = (match[1] ?? match[2]).replace(TRAILING_PUNCT, '')
-    if (settings.extensions[extname(raw).toLowerCase()] !== undefined) return true
-  }
-  return false
+  if (!body.includes('@')) return false
+  const escaped = Object.keys(settings.extensions).map((ext) => ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  if (escaped.length === 0) return false
+  return new RegExp(`(?:${escaped.join('|')})`, 'i').test(body)
 }
 
 /**
@@ -609,20 +624,27 @@ export function installFetchInterceptor(settings) {
         /\/chat\/completions(?:\?|$)/.test(url) &&
         init !== undefined &&
         typeof init.body === 'string' &&
-        looksLikeVideoBody(init.body, settings)
+        maybeVideoBody(init.body, settings)
       ) {
-        const request = JSON.parse(init.body)
-        const videoCapable = await modelAcceptsVideo(original, url, init.headers, request.model, settings)
-        const result = await rewriteRequestBody(request, settings, { videoCapable })
-        if (result.changed) {
-          nextInit = { ...init, body: JSON.stringify(result.request) }
-          void logEvent(settings, {
-            kind: 'fetch-rewrite',
-            url,
-            model: request.model,
-            videoCapable,
-            media: result.media.map((item) => ({ name: item.name, bytes: item.bytes, durationSec: item.durationSec, path: item.path })),
-          })
+        let request
+        try {
+          request = JSON.parse(init.body)
+        } catch {
+          request = undefined
+        }
+        if (request !== undefined) {
+          const videoCapable = await modelAcceptsVideo(original, url, init.headers, request.model, settings)
+          const result = await rewriteRequestBody(request, settings, { videoCapable })
+          if (result.changed) {
+            nextInit = { ...init, body: JSON.stringify(result.request) }
+            void logEvent(settings, {
+              kind: 'fetch-rewrite',
+              url,
+              model: request.model,
+              videoCapable,
+              media: result.media.map((item) => ({ name: item.name, bytes: item.bytes, durationSec: item.durationSec, path: item.path })),
+            })
+          }
         }
       }
     } catch {

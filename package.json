@@ -1,0 +1,47 @@
+{
+  "name": "dsh-video-channel",
+  "version": "0.1.0",
+  "description": "Native video input channel for DeepSeek Harness: a loopback proxy that rewrites attached video files into video_url parts for OpenAI-compatible multimodal endpoints.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "video",
+    "multimodal",
+    "llama.cpp",
+    "video_url"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Hahn123offline/dsh-video-channel.git"
+  },
+  "homepage": "https://github.com/Hahn123offline/dsh-video-channel#readme",
+  "bugs": {
+    "url": "https://github.com/Hahn123offline/dsh-video-channel/issues"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}

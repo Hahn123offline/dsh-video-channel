@@ -1,0 +1,219 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import { createHash } from 'node:crypto'
+import { promises as fsp } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { createProxy, listen, normalizeSettings, rewriteRequestBody } from '../index.js'
+
+const SAMPLE = Buffer.from('not-a-real-mp4-but-bytes-are-bytes-0123456789')
+
+async function fixture() {
+  const dir = await fsp.mkdtemp(join(tmpdir(), 'dvc-'))
+  const file = join(dir, 'sample.mp4')
+  await fsp.writeFile(file, SAMPLE)
+  const sha = createHash('sha256').update(SAMPLE).digest('hex').slice(0, 8)
+  return { dir, file, sha }
+}
+
+async function fakeUpstream() {
+  const seen = []
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8')
+      seen.push({ method: req.method, url: req.url, body })
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ id: 'qwen4-35b-a3b-basalt', owned_by: 'llama-swap' }] }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"model":"qwen","choices":[{"delta":{"content":"OK"}}]}\n\n')
+      res.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return { server, seen, upstream: `http://127.0.0.1:${server.address().port}` }
+}
+
+async function startChannel(upstream, overrides = {}) {
+  const settings = normalizeSettings({ upstream, listenPort: 0, ...overrides }, {})
+  const server = createProxy(settings)
+  const address = await listen(server, settings)
+  return { settings, server, port: address.port }
+}
+
+function handleText(file, sha) {
+  return `[File "sample.mp4" (${SAMPLE.length} bytes, sha256:${sha}): verbatim read-only copy saved at ${JSON.stringify(file)}.]`
+}
+
+test('file handle is rewritten into a video_url part and the response streams through', async () => {
+  const { file, sha } = await fixture()
+  const upstream = await fakeUpstream()
+  const channel = await startChannel(upstream.upstream)
+  try {
+    const response = await fetch(`http://127.0.0.1:${channel.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer test' },
+      body: JSON.stringify({
+        model: 'qwen4-35b-a3b-basalt',
+        stream: true,
+        messages: [{ role: 'user', content: handleText(file, sha) }],
+      }),
+    })
+    const text = await response.text()
+    assert.match(text, /OK/)
+    assert.match(text, /\[DONE\]/)
+    const sent = JSON.parse(upstream.seen[0].body)
+    const parts = sent.messages[0].content
+    assert.ok(Array.isArray(parts))
+    const video = parts.find((part) => part.type === 'video_url')
+    assert.ok(video, 'video_url part present')
+    assert.ok(video.video_url.url.startsWith('data:video/mp4;base64,'))
+    assert.equal(video.max_frames, 256, 'sampling hint bounds long videos')
+    assert.equal(Buffer.from(video.video_url.url.split(',')[1], 'base64').toString('utf8'), SAMPLE.toString('utf8'))
+    assert.ok(!JSON.stringify(sent).includes('verbatim read-only copy saved at'), 'handle text is gone')
+    assert.ok(parts.some((part) => part.type === 'text' && /Native video is attached directly/.test(part.text)))
+    assert.equal(upstream.seen[0].method, 'POST')
+  } finally {
+    channel.server.close()
+    upstream.server.close()
+  }
+})
+
+test('@path mention resolves against the working directory', async () => {
+  const { dir } = await fixture()
+  const upstream = await fakeUpstream()
+  const channel = await startChannel(upstream.upstream)
+  try {
+    await fetch(`http://127.0.0.1:${channel.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'qwen4-35b-a3b-basalt',
+        messages: [
+          { role: 'system', content: `Current working directory: ${JSON.stringify(dir)}\nYou are an agent.` },
+          { role: 'user', content: '看看 @sample.mp4 讲了什么' },
+        ],
+      }),
+    })
+    const sent = JSON.parse(upstream.seen[0].body)
+    const user = sent.messages.find((message) => message.role === 'user')
+    const parts = user.content
+    assert.ok(Array.isArray(parts))
+    assert.ok(parts.some((part) => part.type === 'video_url'))
+    assert.ok(!JSON.stringify(parts).includes('@sample.mp4'))
+  } finally {
+    channel.server.close()
+    upstream.server.close()
+  }
+})
+
+test('assistant messages and non-video mentions are untouched', async () => {
+  const { file, sha } = await fixture()
+  const upstream = await fakeUpstream()
+  const channel = await startChannel(upstream.upstream)
+  try {
+    const assistantHandle = `[File "sample.mp4" (${SAMPLE.length} bytes, sha256:${sha}): verbatim read-only copy saved at ${JSON.stringify(file)}.]`
+    await fetch(`http://127.0.0.1:${channel.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'qwen4-35b-a3b-basalt',
+        messages: [
+          { role: 'user', content: 'hello, read @notes.txt please' },
+          { role: 'assistant', content: assistantHandle },
+        ],
+      }),
+    })
+    const sent = JSON.parse(upstream.seen[0].body)
+    assert.equal(typeof sent.messages[0].content, 'string')
+    assert.match(sent.messages[0].content, /@notes\.txt/)
+    assert.match(sent.messages[1].content, /verbatim read-only copy saved at/)
+  } finally {
+    channel.server.close()
+    upstream.server.close()
+  }
+})
+
+test('a file over the inline limit becomes a text note, not a part', async () => {
+  const { file, sha } = await fixture()
+  const upstream = await fakeUpstream()
+  const channel = await startChannel(upstream.upstream, { maxInlineBytes: 4 })
+  try {
+    await fetch(`http://127.0.0.1:${channel.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: handleText(file, sha) }] }),
+    })
+    const sent = JSON.parse(upstream.seen[0].body)
+    assert.equal(sent.messages[0].content[0].type, 'text')
+    assert.match(sent.messages[0].content[0].text, /exceeds the/)
+    assert.ok(!JSON.stringify(sent).includes('"type":"video_url"'))
+  } finally {
+    channel.server.close()
+    upstream.server.close()
+  }
+})
+
+test('sha256 mismatch is refused', async () => {
+  const { file } = await fixture()
+  const upstream = await fakeUpstream()
+  const channel = await startChannel(upstream.upstream)
+  try {
+    await fetch(`http://127.0.0.1:${channel.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: handleText(file, 'deadbeef') }] }),
+    })
+    const sent = JSON.parse(upstream.seen[0].body)
+    assert.match(JSON.stringify(sent), /sha256 mismatch/)
+    assert.ok(!JSON.stringify(sent).includes('"type":"video_url"'))
+  } finally {
+    channel.server.close()
+    upstream.server.close()
+  }
+})
+
+test('the model allowlist disables rewriting for other models', async () => {
+  const { file, sha } = await fixture()
+  const upstream = await fakeUpstream()
+  const channel = await startChannel(upstream.upstream, { models: ['only-this-one'] })
+  try {
+    await fetch(`http://127.0.0.1:${channel.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'other', messages: [{ role: 'user', content: handleText(file, sha) }] }),
+    })
+    const sent = JSON.parse(upstream.seen[0].body)
+    assert.equal(typeof sent.messages[0].content, 'string')
+    assert.match(sent.messages[0].content, /verbatim read-only copy saved at/)
+  } finally {
+    channel.server.close()
+    upstream.server.close()
+  }
+})
+
+test('GET /v1/models is proxied untouched', async () => {
+  const upstream = await fakeUpstream()
+  const channel = await startChannel(upstream.upstream)
+  try {
+    const response = await fetch(`http://127.0.0.1:${channel.port}/v1/models`)
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal(body.data[0].id, 'qwen4-35b-a3b-basalt')
+  } finally {
+    channel.server.close()
+    upstream.server.close()
+  }
+})
+
+test('rewriteRequestBody is a no-op when nothing matches', async () => {
+  const request = { model: 'm', messages: [{ role: 'user', content: 'plain question' }] }
+  const result = await rewriteRequestBody(request, normalizeSettings({}, {}))
+  assert.equal(result.changed, false)
+  assert.equal(result.request.messages[0].content, 'plain question')
+})

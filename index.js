@@ -1,0 +1,434 @@
+/**
+ * dsh-video-channel — Host-only native video input for DeepSeek Harness.
+ *
+ * DSH's message vocabulary is text and image only, and a file attachment becomes
+ * a path handle before any adapter sees it. This plugin runs a loopback
+ * OpenAI-compatible proxy: point the provider's baseURL at it, and outgoing
+ * chat bodies get their video handles / `@path` mentions rewritten into
+ * `video_url` content parts before the request is forwarded upstream.
+ *
+ * Nothing is sampled, transcoded, or transcribed: the endpoint's own media
+ * pipeline receives the original bytes.
+ *
+ * Settings live in `$DSH_HOME/video-channel/settings.json`; environment
+ * overrides DVC_UPSTREAM / DVC_PORT / DVC_HOST / DVC_MODELS / DVC_MAX_BYTES
+ * exist for tests and quick experiments.
+ */
+import http from 'node:http'
+import https from 'node:https'
+import { createHash } from 'node:crypto'
+import { promises as fsp } from 'node:fs'
+import { extname, isAbsolute, join, resolve as resolvePath } from 'node:path'
+import { homedir } from 'node:os'
+
+export const name = 'video-channel'
+
+const MEDIA_HINT = (
+  'Native video is attached directly as video_url content parts in this conversation. ' +
+  'Inspect those parts directly; do not run ffmpeg, extract frames, or transcribe audio to examine an attached file.'
+)
+
+const VIDEO_EXTENSIONS = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.mpg': 'video/mpeg',
+  '.mpeg': 'video/mpeg',
+  '.ts': 'video/mp2t',
+  '.m2ts': 'video/mp2t',
+  '.flv': 'video/x-flv',
+  '.wmv': 'video/x-ms-wmv',
+  '.ogv': 'video/ogg',
+  '.3gp': 'video/3gpp',
+}
+
+const FILE_HANDLE = /\[File ("(?:[^"\\]|\\.)*") \((\d+) bytes, sha256:([0-9a-fA-F]{8})\): verbatim read-only copy saved at ("(?:[^"\\]|\\.)*")\.[\s\S]*?\]/g
+const MENTION = /@(?:"([^"\n]+)"|([^\s@]+))/g
+const CWD_LINE = /Current working directory: ("(?:[^"\\]|\\.)*")/g
+const TRAILING_PUNCT = /[.,;:!?，。；：！？、）】》>]+$/
+const HOP_HEADERS = new Set([
+  'host',
+  'content-length',
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'upgrade',
+  'proxy-connection',
+  'accept-encoding',
+])
+
+export function dshHome(env = process.env) {
+  return env.DSH_HOME && env.DSH_HOME.length > 0 ? env.DSH_HOME : join(homedir(), '.dsh')
+}
+
+export function settingsPath(env = process.env) {
+  return join(dshHome(env), 'video-channel', 'settings.json')
+}
+
+export function normalizeSettings(raw = {}, env = process.env) {
+  const settings = {
+    upstream: String(env.DVC_UPSTREAM ?? raw.upstream ?? 'http://127.0.0.1:8088'),
+    listenHost: String(env.DVC_HOST ?? raw.listenHost ?? '127.0.0.1'),
+    listenPort: Number(env.DVC_PORT ?? raw.listenPort ?? 8799),
+    models: Array.isArray(raw.models) ? raw.models.map(String) : [],
+    maxInlineBytes: Number(env.DVC_MAX_BYTES ?? raw.maxInlineBytes ?? 128 * 1024 * 1024),
+    maxBodyBytes: Number(raw.maxBodyBytes ?? 256 * 1024 * 1024),
+    // Sampling hints forwarded on each video part (llama.cpp/Basalt read them):
+    // `maxFrames` bounds the frames one video contributes, which also keeps a
+    // conversation under the engine's 256-picture cache limit (2 frames = 1
+    // picture, so <=256 frames is safe); 0 disables the hint.
+    maxFrames: Number(env.DVC_MAX_FRAMES ?? raw.maxFrames ?? 256),
+    fps: Number(env.DVC_FPS ?? raw.fps ?? 0),
+    extensions: { ...VIDEO_EXTENSIONS, ...(raw.extensions ?? {}) },
+    logFile: raw.logFile ?? null,
+  }
+  if (!Number.isFinite(settings.listenPort) || settings.listenPort < 0) settings.listenPort = 8799
+  if (!Number.isFinite(settings.maxFrames) || settings.maxFrames < 4) settings.maxFrames = 0
+  if (settings.maxFrames > 768) settings.maxFrames = 768
+  if (!Number.isFinite(settings.fps) || settings.fps < 0) settings.fps = 0
+  if (settings.fps > 60) settings.fps = 60
+  return settings
+}
+
+export async function loadSettings(env = process.env) {
+  let raw = {}
+  try {
+    raw = JSON.parse(await fsp.readFile(settingsPath(env), 'utf8'))
+  } catch {
+    /* absent settings mean defaults */
+  }
+  const settings = normalizeSettings(raw, env)
+  if (env.DVC_MODELS) settings.models = env.DVC_MODELS.split(',').map((id) => id.trim()).filter(Boolean)
+  return settings
+}
+
+/** A regex capture of a quoted JSON string includes its quotes; decode it. */
+function unquoted(value) {
+  if (typeof value !== 'string') return value
+  try {
+    return JSON.parse(value)
+  } catch {
+    return value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1) : value
+  }
+}
+
+function findCwd(messages) {
+  for (const message of messages ?? []) {
+    const content = message?.content
+    const texts = typeof content === 'string' ? [content] : Array.isArray(content) ? content.filter((part) => part?.type === 'text').map((part) => part.text) : []
+    for (const text of texts) {
+      if (typeof text !== 'string') continue
+      const re = new RegExp(CWD_LINE.source, 'g')
+      const match = re.exec(text)
+      if (match) return unquoted(match[1])
+    }
+  }
+  return undefined
+}
+
+async function videoPartFor(spec, settings, verifyIdentity) {
+  const path = spec.path
+  if (typeof path !== 'string' || path.length === 0) return { text: '[video attachment omitted: no path]' }
+  const mime = settings.extensions[extname(path).toLowerCase()]
+  const label = spec.name ?? path
+  if (mime === undefined) return { text: `[video attachment ${label} omitted: not a configured video format]` }
+  let stat
+  try {
+    stat = await fsp.stat(path)
+  } catch {
+    return { text: `[video attachment ${label} omitted: file not found]` }
+  }
+  if (!stat.isFile()) return { text: `[video attachment ${label} omitted: not a regular file]` }
+  if (stat.size > settings.maxInlineBytes) {
+    return { text: `[video attachment ${label} omitted: ${stat.size} bytes exceeds the ${settings.maxInlineBytes}-byte inline limit]` }
+  }
+  let bytes
+  try {
+    bytes = await fsp.readFile(path)
+  } catch {
+    return { text: `[video attachment ${label} omitted: unreadable]` }
+  }
+  if (verifyIdentity) {
+    if (Number.isFinite(spec.bytes) && spec.bytes !== bytes.length) {
+      return { text: `[video attachment ${label} omitted: size mismatch (handle says ${spec.bytes} bytes, file has ${bytes.length})]` }
+    }
+    if (typeof spec.sha === 'string' && spec.sha.length > 0) {
+      const digest = createHash('sha256').update(bytes).digest('hex')
+      if (!digest.startsWith(spec.sha.toLowerCase())) {
+        return { text: `[video attachment ${label} omitted: sha256 mismatch]` }
+      }
+    }
+  }
+  const hint = {}
+  if (settings.maxFrames > 0) hint.max_frames = settings.maxFrames
+  if (settings.fps > 0) hint.fps = settings.fps
+  return { part: { type: 'video_url', video_url: { url: `data:${mime};base64,${bytes.toString('base64')}` }, ...hint } }
+}
+
+async function rewriteMentionSegment(segment, info, settings) {
+  const parts = []
+  let changed = false
+  let last = 0
+  const re = new RegExp(MENTION.source, 'g')
+  let match
+  while ((match = re.exec(segment)) !== null) {
+    const raw = match[1] ?? match[2]
+    const candidate = raw.replace(TRAILING_PUNCT, '')
+    let resolved
+    if (isAbsolute(candidate)) resolved = candidate
+    else if (info.cwd) resolved = resolvePath(info.cwd, candidate)
+    else resolved = undefined
+    if (resolved === undefined || settings.extensions[extname(resolved).toLowerCase()] === undefined) continue
+    const result = await videoPartFor({ path: resolved, name: candidate }, settings, false)
+    if (result.part === undefined) continue
+    const before = segment.slice(last, match.index)
+    if (before.length > 0) parts.push({ type: 'text', text: before })
+    parts.push(result.part)
+    last = match.index + match[0].length
+    changed = true
+  }
+  const tail = segment.slice(last)
+  if (tail.length > 0) parts.push({ type: 'text', text: tail })
+  return { parts, changed }
+}
+
+async function rewriteContent(text, info, settings) {
+  const parts = []
+  let changed = false
+  let last = 0
+  const re = new RegExp(FILE_HANDLE.source, 'g')
+  let match
+  while ((match = re.exec(text)) !== null) {
+    const segment = await rewriteMentionSegment(text.slice(last, match.index), info, settings)
+    if (segment.changed) changed = true
+    parts.push(...segment.parts)
+    const spec = {
+      name: unquoted(match[1]),
+      bytes: Number(match[2]),
+      sha: match[3],
+      path: unquoted(match[4]),
+    }
+    const result = await videoPartFor(spec, settings, true)
+    if (result.part !== undefined) {
+      parts.push(result.part)
+      changed = true
+    } else if (settings.extensions[extname(spec.path).toLowerCase()] !== undefined) {
+      // A declared video handle we could not attach: leave a visible note in its
+      // place so the model knows a file was dropped, and the user sees why.
+      parts.push({ type: 'text', text: result.text })
+      changed = true
+    } else {
+      // Not a configured video format: keep the original handle text untouched.
+      parts.push({ type: 'text', text: match[0] })
+    }
+    last = match.index + match[0].length
+  }
+  const tail = await rewriteMentionSegment(text.slice(last), info, settings)
+  if (tail.changed) changed = true
+  parts.push(...tail.parts)
+  if (!changed) return { parts: [{ type: 'text', text }], changed: false }
+  return { parts: parts.filter((part) => part.type !== 'text' || part.text.length > 0), changed: true }
+}
+
+function appendHint(message) {
+  if (message === undefined) return
+  const content = message.content
+  if (typeof content === 'string') {
+    message.content = [{ type: 'text', text: content }, { type: 'text', text: MEDIA_HINT }]
+    return
+  }
+  if (Array.isArray(content)) content.push({ type: 'text', text: MEDIA_HINT })
+}
+
+/**
+ * Rewrite one parsed chat-completions body in place.
+ * @returns {Promise<{changed: boolean, request: any}>}
+ */
+export async function rewriteRequestBody(request, settings) {
+  const messages = request?.messages
+  if (!Array.isArray(messages)) return { changed: false, request }
+  if (settings.models.length > 0 && !settings.models.includes(String(request.model))) {
+    return { changed: false, request }
+  }
+  const info = { cwd: findCwd(messages) }
+  let changed = false
+  for (const message of messages) {
+    if (message?.role !== 'user') continue
+    const content = message.content
+    if (typeof content === 'string') {
+      const result = await rewriteContent(content, info, settings)
+      if (!result.changed) continue
+      message.content = result.parts.length === 1 && result.parts[0].type === 'text' ? result.parts[0].text : result.parts
+      changed = true
+    } else if (Array.isArray(content)) {
+      const next = []
+      for (const part of content) {
+        if (part?.type === 'text' && typeof part.text === 'string') {
+          const result = await rewriteContent(part.text, info, settings)
+          if (result.changed) {
+            next.push(...result.parts)
+            changed = true
+            continue
+          }
+        }
+        next.push(part)
+      }
+      if (changed) message.content = next
+    }
+  }
+  if (!changed) return { changed: false, request }
+  const lastUser = [...messages].reverse().find((message) => message?.role === 'user')
+  appendHint(lastUser)
+  return { changed: true, request }
+}
+
+function mediaSummary(request) {
+  const media = []
+  for (const message of request?.messages ?? []) {
+    if (!Array.isArray(message?.content)) continue
+    for (const part of message.content) {
+      if (part?.type === 'video_url') media.push({ partType: 'video_url', urlBytes: String(part.video_url?.url ?? '').length })
+    }
+  }
+  return media
+}
+
+async function logEvent(settings, entry) {
+  if (settings.logFile === null) return
+  try {
+    await fsp.mkdir(join(settings.logFile, '..'), { recursive: true })
+    await fsp.appendFile(settings.logFile, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n')
+  } catch {
+    /* logging must never break a request */
+  }
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let total = 0
+    req.on('data', (chunk) => {
+      total += chunk.length
+      if (total > limit) {
+        reject(Object.assign(new Error('request body too large'), { code: 'BODY_TOO_LARGE' }))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks)))
+    req.on('error', reject)
+  })
+}
+
+function forward(upstream, req, res, body) {
+  const target = new URL(req.url ?? '/', upstream)
+  const transport = target.protocol === 'https:' ? https : http
+  const headers = {}
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (!HOP_HEADERS.has(key) && value !== undefined) headers[key] = value
+  }
+  if (body !== undefined) headers['content-length'] = String(body.length)
+  const upstreamRequest = transport.request(
+    {
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port,
+      method: req.method,
+      path: target.pathname + target.search,
+      headers,
+      timeout: 0,
+    },
+    (upstreamResponse) => {
+      const outHeaders = {}
+      for (const [key, value] of Object.entries(upstreamResponse.headers)) {
+        if (!HOP_HEADERS.has(key)) outHeaders[key] = value
+      }
+      res.writeHead(upstreamResponse.statusCode ?? 502, outHeaders)
+      upstreamResponse.pipe(res)
+    },
+  )
+  upstreamRequest.on('error', (error) => {
+    if (!res.headersSent) {
+      res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('video-channel: upstream error: ' + error.message)
+    } else {
+      res.destroy(error)
+    }
+  })
+  if (body !== undefined && body.length > 0) upstreamRequest.end(body)
+  else upstreamRequest.end()
+}
+
+function isChatCompletions(req) {
+  return req.method === 'POST' && /\/chat\/completions(?:\?|$)/.test(req.url ?? '')
+}
+
+async function handleRequest(req, res, settings, upstream) {
+  let body
+  try {
+    body = await readBody(req, settings.maxBodyBytes)
+  } catch (error) {
+    if (error?.code === 'BODY_TOO_LARGE') {
+      res.writeHead(413, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('video-channel: request body exceeds the configured limit')
+      return
+    }
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('video-channel: could not read request body')
+    return
+  }
+  let outbound = body
+  if (isChatCompletions(req) && body.length > 0) {
+    try {
+      const request = JSON.parse(body.toString('utf8'))
+      const result = await rewriteRequestBody(request, settings)
+      if (result.changed) {
+        outbound = Buffer.from(JSON.stringify(result.request))
+        await logEvent(settings, { kind: 'request', model: request.model, media: mediaSummary(result.request) })
+      }
+    } catch {
+      /* unparseable bodies are forwarded untouched */
+    }
+  }
+  forward(upstream, req, res, outbound)
+}
+
+export function createProxy(settings) {
+  const upstream = new URL(settings.upstream)
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res, settings, upstream).catch((error) => {
+      if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('video-channel: ' + String(error?.message ?? error))
+    })
+  })
+  return server
+}
+
+export function listen(server, settings) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(settings.listenPort, settings.listenHost, () => {
+      server.off('error', reject)
+      resolve(server.address())
+    })
+  })
+}
+
+export async function apply(ctx) {
+  const settings = await loadSettings()
+  const server = createProxy(settings)
+  try {
+    const address = await listen(server, settings)
+    const port = typeof address === 'object' && address !== null ? address.port : settings.listenPort
+    console.log('[video-channel] listening on http://%s:%s/v1 -> %s', settings.listenHost, port, settings.upstream)
+    if (settings.models.length > 0) console.log('[video-channel] models:', settings.models.join(', '))
+  } catch (error) {
+    console.error('[video-channel] could not listen on', settings.listenHost, settings.listenPort, String(error?.message ?? error))
+  }
+  return () => new Promise((resolve) => server.close(() => resolve()))
+}
+

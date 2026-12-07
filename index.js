@@ -17,11 +17,24 @@
 import http from 'node:http'
 import https from 'node:https'
 import { createHash } from 'node:crypto'
-import { promises as fsp } from 'node:fs'
+import { promises as fsp, readFileSync } from 'node:fs'
 import { extname, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { homedir } from 'node:os'
 
 export const name = 'video-channel'
+
+/**
+ * The version this process actually loaded. Printed at startup and written to
+ * the JSONL log so "which build is running on that machine?" never has to be
+ * guessed from behaviour again (a stale copy was indistinguishable before).
+ */
+export const VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
+  } catch {
+    return 'unknown'
+  }
+})()
 
 const MEDIA_HINT = (
   'Native video is attached directly as video_url content parts in this conversation. ' +
@@ -663,6 +676,25 @@ export function installFetchInterceptor(settings) {
 export async function apply(ctx) {
   const settings = await loadSettings()
   const disposers = []
+  console.log(
+    '[video-channel] v%s loaded (mode=%s, maxFrames=%s, fps=%s, maxInlineBytes=%s)',
+    VERSION,
+    settings.mode,
+    settings.maxFrames,
+    settings.fps === 0 ? 'auto' : settings.fps,
+    settings.maxInlineBytes,
+  )
+  void logEvent(settings, {
+    kind: 'startup',
+    version: VERSION,
+    mode: settings.mode,
+    upstream: settings.upstream,
+    listenPort: settings.listenPort,
+    maxInlineBytes: settings.maxInlineBytes,
+    maxFrames: settings.maxFrames,
+    fps: settings.fps,
+    models: settings.models,
+  })
   if (settings.mode === 'fetch' || settings.mode === 'both') {
     disposers.push(installFetchInterceptor(settings))
     console.log('[video-channel] fetch interception on (zero-config: existing provider URLs keep working)')

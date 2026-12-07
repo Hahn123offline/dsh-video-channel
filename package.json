@@ -1,6 +1,6 @@
 {
   "name": "dsh-video-channel",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Native video input channel for DeepSeek Harness: a loopback proxy that rewrites attached video files into video_url parts for OpenAI-compatible multimodal endpoints.",
   "type": "module",
   "main": "./index.js",

@@ -20,6 +20,10 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-video-channel
 
 要求 DSH `>=0.2.2-rc.5 <0.3.0`（`engines.dsh`），Node ≥ 20。尚未发布 npm。
 
+**确认版本**：插件启动时打印 `[video-channel] v0.1.1 loaded (mode=…, maxFrames=…, …)`，
+并往 JSONL 日志写一条 `{"kind":"startup","version":"0.1.1",…}`。升级后如果启动日志里的
+版本号没变，说明还是旧代码（没重启、或装到了另一个 profile）——别再靠行为猜。
+
 ## 配置
 
 默认 `mode: "both"`（fetch 零配置 + 8799 代理）。改配置写 `$DSH_HOME/video-channel/settings.json`，
@@ -61,7 +65,10 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-video-channel
 1. 装插件、重启 DSH。
 2. **什么都不用改**：用现有 provider（本机 8088、局域网、隧道 URL 都行）选中模型，
    拖视频 / `+` 上传 / `@` 提及，然后提问。插件把附件句柄或 `@视频路径` 改写为
-   `video_url`，请求照常发往你的 baseURL。
+   `video_url`，请求照常发往你的 baseURL。路径带空格时用 DSH 的引号写法
+   `@"C:\my clips\a.mp4"`（0.1.1 修复了这类消息在 JSON 转义后漏识别的问题）。
+   视频读不到（文件不存在 / 超过 `maxInlineBytes` / 不可读）时，原位置会留下
+   `[video attachment … omitted: …]` 说明，不会静默丢掉。
 3. 如果还想给非 DSH 客户端一个视频端点，proxy 模式会另外监听
    `http://127.0.0.1:8799/v1`（上游默认本机 8088），把它当普通 OpenAI 兼容 provider 用即可。
 4. **能力感知**：改写前会读该端点的 `/v1/models`（60s 缓存）判断模型是否声明视频输入。
@@ -90,10 +97,16 @@ Basalt 0.7.0 上实测）。
 
 ## 已验证（2026-12-07）
 
-- `node --test`：18 个用例全绿——fetch 模式（句柄改写、`@path` 提及、非视频句柄放行、
-  restore、mode 校验、来源说明、非视频模型降级）、MP4 时长探测、proxy 模式（句柄改写、
-  `@path` 相对 cwd 解析、assistant 消息不改写、超限/哈希不匹配降级为文本说明、模型 allowlist、
+- `node --test`：22 个用例全绿——fetch 模式（句柄改写、`@path` 提及、带空格的引号
+  `@"…"` 提及、不可附加的视频留下说明、非视频句柄放行、restore、mode 校验、来源说明、
+  非视频模型降级、版本自检）、MP4 时长探测、proxy 模式（句柄改写、`@path` 相对 cwd 解析、
+  assistant 消息不改写、超限/哈希不匹配降级为文本说明、模型 allowlist、
   `GET /v1/models` 透传、无匹配时 no-op）。
+- **远程机修复（2026-12-07，0.1.1）**：raw body 是 JSON 转义的，旧预过滤器在原始字符串上
+  匹配 `@"…"`，`@\"…\"` 会漏掉引号分支、无引号分支又在第一个空格处截断——带空格的路径
+  因此整条被跳过，模型只看到文件路径。现在预过滤只做廉价信号（`@` + 视频扩展名），
+  真正的判断在解码后的文本上做；`@` 提及无法附加时也像句柄分支一样留下可见说明。
+  远程机装 0.1.1 后已实测正常看视频。
 - **P0 实测**：1M 模型收到 2s 红视频 → 请求体 `text,video_url,text,text`，来源说明含
   「2.0s、at most 256 frames、source path」；spark 收到同一视频 → 请求体无 `video_url`，
   提示用 `video_storyboard / video_zoom` 读（`FALLBACK: yes`）。

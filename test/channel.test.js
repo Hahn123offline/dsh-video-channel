@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { promises as fsp } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createProxy, listen, normalizeSettings, rewriteRequestBody } from '../index.js'
+import { VERSION, createProxy, listen, normalizeSettings, rewriteRequestBody } from '../index.js'
 
 const SAMPLE = Buffer.from('not-a-real-mp4-but-bytes-are-bytes-0123456789')
 
@@ -237,5 +237,13 @@ test('an @mention that cannot be attached leaves a note in place of the mention'
   const text = JSON.stringify(request.messages[0].content)
   assert.match(text, /file not found/)
   assert.ok(!text.includes('"type":"video_url"'))
+})
+
+test('the running build reports its own version', async () => {
+  // Startup prints this version and writes a `startup` log entry: "is that
+  // machine running the new code?" is otherwise only inferable from behaviour.
+  assert.match(VERSION, /^\d+\.\d+\.\d+/)
+  const pkg = JSON.parse(await fsp.readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(VERSION, pkg.version)
 })
 

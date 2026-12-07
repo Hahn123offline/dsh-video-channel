@@ -70,6 +70,10 @@ export function settingsPath(env = process.env) {
 
 export function normalizeSettings(raw = {}, env = process.env) {
   const settings = {
+    // fetch = zero-config: rewrite inside the DSH process by wrapping globalThis.fetch
+    // (works with whatever baseURL the provider already has, local or tunnel).
+    // proxy = the loopback listener for non-DSH clients / advanced setups.
+    mode: String(env.DVC_MODE ?? raw.mode ?? 'both'),
     upstream: String(env.DVC_UPSTREAM ?? raw.upstream ?? 'http://127.0.0.1:8088'),
     listenHost: String(env.DVC_HOST ?? raw.listenHost ?? '127.0.0.1'),
     listenPort: Number(env.DVC_PORT ?? raw.listenPort ?? 8799),
@@ -85,6 +89,7 @@ export function normalizeSettings(raw = {}, env = process.env) {
     extensions: { ...VIDEO_EXTENSIONS, ...(raw.extensions ?? {}) },
     logFile: raw.logFile ?? null,
   }
+  if (!['fetch', 'proxy', 'both'].includes(settings.mode)) settings.mode = 'both'
   if (!Number.isFinite(settings.listenPort) || settings.listenPort < 0) settings.listenPort = 8799
   if (!Number.isFinite(settings.maxFrames) || settings.maxFrames < 4) settings.maxFrames = 0
   if (settings.maxFrames > 768) settings.maxFrames = 768
@@ -418,17 +423,102 @@ export function listen(server, settings) {
   })
 }
 
+/**
+ * Cheap pre-check before parsing a body: a file handle, or an `@path` mention
+ * whose extension is a configured video format.
+ */
+function looksLikeVideoBody(body, settings) {
+  if (body.includes('verbatim read-only copy saved at')) return true
+  const mention = /@(?:"([^"\n]+)"|([^\s@]+))/g
+  let match
+  while ((match = mention.exec(body)) !== null) {
+    const raw = (match[1] ?? match[2]).replace(TRAILING_PUNCT, '')
+    if (settings.extensions[extname(raw).toLowerCase()] !== undefined) return true
+  }
+  return false
+}
+
+/**
+ * Zero-config mode: wrap globalThis.fetch inside the DSH host process. Only a
+ * POST to an OpenAI chat-completions URL whose body names a local video file is
+ * rewritten; every other request (and every response) passes through untouched.
+ *
+ * This is what makes "install the plugin, restart, attach a video" work with the
+ * provider's existing baseURL — local, LAN or tunnel — because the bytes are read
+ * from the machine that actually holds the file, and the request body is already
+ * the thing pi-ai is about to send.
+ *
+ * @returns {() => void} disposer that restores the original fetch when called.
+ */
+export function installFetchInterceptor(settings) {
+  const original = globalThis.fetch
+  let restored = false
+  const wrapped = async function (input, init) {
+    let nextInit = init
+    try {
+      let url
+      let method = init?.method
+      if (typeof input === 'string') url = input
+      else if (input instanceof URL) url = input.href
+      else if (input !== null && typeof input === 'object' && 'url' in input) {
+        url = input.url
+        method = method ?? input.method
+      }
+      if (
+        typeof url === 'string' &&
+        String(method ?? 'GET').toUpperCase() === 'POST' &&
+        /\/chat\/completions(?:\?|$)/.test(url) &&
+        init !== undefined &&
+        typeof init.body === 'string' &&
+        looksLikeVideoBody(init.body, settings)
+      ) {
+        const request = JSON.parse(init.body)
+        const result = await rewriteRequestBody(request, settings)
+        if (result.changed) {
+          nextInit = { ...init, body: JSON.stringify(result.request) }
+          void logEvent(settings, { kind: 'fetch-rewrite', url, model: request.model, media: mediaSummary(result.request) })
+        }
+      }
+    } catch {
+      nextInit = init
+    }
+    return original(input, nextInit)
+  }
+  globalThis.fetch = wrapped
+  return () => {
+    if (restored) return
+    restored = true
+    if (globalThis.fetch === wrapped) globalThis.fetch = original
+  }
+}
+
 export async function apply(ctx) {
   const settings = await loadSettings()
-  const server = createProxy(settings)
-  try {
-    const address = await listen(server, settings)
-    const port = typeof address === 'object' && address !== null ? address.port : settings.listenPort
-    console.log('[video-channel] listening on http://%s:%s/v1 -> %s', settings.listenHost, port, settings.upstream)
-    if (settings.models.length > 0) console.log('[video-channel] models:', settings.models.join(', '))
-  } catch (error) {
-    console.error('[video-channel] could not listen on', settings.listenHost, settings.listenPort, String(error?.message ?? error))
+  const disposers = []
+  if (settings.mode === 'fetch' || settings.mode === 'both') {
+    disposers.push(installFetchInterceptor(settings))
+    console.log('[video-channel] fetch interception on (zero-config: existing provider URLs keep working)')
   }
-  return () => new Promise((resolve) => server.close(() => resolve()))
+  if (settings.mode === 'proxy' || settings.mode === 'both') {
+    const server = createProxy(settings)
+    try {
+      const address = await listen(server, settings)
+      const port = typeof address === 'object' && address !== null ? address.port : settings.listenPort
+      console.log('[video-channel] listening on http://%s:%s/v1 -> %s', settings.listenHost, port, settings.upstream)
+      if (settings.models.length > 0) console.log('[video-channel] models:', settings.models.join(', '))
+    } catch (error) {
+      console.error('[video-channel] could not listen on', settings.listenHost, settings.listenPort, String(error?.message ?? error))
+    }
+    disposers.push(() => new Promise((resolve) => server.close(() => resolve())))
+  }
+  return () => {
+    for (const dispose of disposers.reverse()) {
+      try {
+        dispose()
+      } catch {
+        /* keep disposing */
+      }
+    }
+  }
 }
 

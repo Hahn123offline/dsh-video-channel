@@ -1,59 +1,68 @@
 # dsh-video-channel
 
 给 DSH 补一个**原生视频输入通道**的 Host-only 插件。DSH 的消息词汇只有 text/image，
-附件在任何适配器看到之前就变成路径句柄；这个插件在 pi-ai 适配器与真实端点之间放一个
-loopback 代理，把消息里的视频句柄 / `@path` 改写成 `video_url` content part，
-端点的视觉管线直接解码原始视频字节——不抽帧、不转码、不转写。
+附件在任何适配器看到之前就变成路径句柄。插件把消息里的视频句柄 / `@path` 改写成
+`video_url` content part，端点的视觉管线直接解码原始视频字节——不抽帧、不转码、不转写。
+
+默认的 **fetch 模式**在 DSH 进程内包装 `globalThis.fetch`，只在「请求体里出现能解析到
+本机视频文件的句柄或 `@路径`」时改写，其余请求原样放行。所以装完重启就能用：
+**不需要改 provider 的 baseURL，不需要新端口，不需要动隧道映射**。另保留 proxy 模式
+（loopback 监听）给非 DSH 客户端或高级用法。
 
 ## 安装
 
 ```powershell
-# 本地目录
-dsh plugin --profile desktop add link:C:\\path\\to\\dsh-video-channel
-# 或 DSH 设置 → 插件 → 添加插件 → 本地目录，选择本目录后重启
+# GitHub（推荐）
+dsh plugin --profile desktop add git+https://github.com/Hahn123offline/dsh-video-channel
+# 或本地目录
+dsh plugin --profile desktop add link:C:\path\to\dsh-video-channel
 ```
 
 要求 DSH `>=0.2.2-rc.5 <0.3.0`（`engines.dsh`），Node ≥ 20。尚未发布 npm。
 
 ## 配置
 
-默认监听 `127.0.0.1:8799`，上游 `http://127.0.0.1:8088`。改配置写
-`$DSH_HOME/video-channel/settings.json`：
+默认 `mode: "both"`（fetch 零配置 + 8799 代理）。改配置写 `$DSH_HOME/video-channel/settings.json`，
+全部字段都可省略：
 
 ```json
 {
+  "mode": "both",
   "upstream": "http://127.0.0.1:8088",
   "listenHost": "127.0.0.1",
   "listenPort": 8799,
   "models": [],
   "maxInlineBytes": 134217728,
+  "maxFrames": 256,
+  "fps": 0,
   "logFile": "C:\\Users\\you\\.dsh\\logs\\video-channel.log"
 }
 ```
 
+- `mode`：`fetch`（只做进程内拦截，零配置）/ `proxy`（只开 8799 监听）/ `both`（默认）。
 - `models`：空数组 = 所有模型都改写；填了 id 就只对 allowlist 生效。
 - `maxInlineBytes`：单个视频内联上限（默认 128 MiB）。超限会在消息里留一条说明而不是附件。
+  过隧道时建议压到 32–64 MiB。
 - `maxFrames`：每个视频最多抽多少帧（默认 256，4–768，0 关闭）。**长视频必看**：Basalt 引擎
   一个会话最多缓存 256 张「picture」，而视频每 2 帧算 1 张 picture——默认 2 fps 下约 256 秒
   （4.3 分钟）就会触顶报 `the conversation holds 256 pictures already`。设 256 帧后，
   任意长度的视频都会被均匀降采样到 ≤256 帧（≈≤128 张 picture），整段仍有覆盖。
 - `fps`：可选，显式指定抽帧率（0 表示交给引擎按 2 fps + maxFrames 处理；上限 60）。
-- `upstream` 必须是不含 `/v1` 的根地址（插件按请求路径原样转发）。
+- `upstream` 仅 proxy 模式用，必须是不含 `/v1` 的根地址。
 
-环境变量 `DVC_UPSTREAM` / `DVC_HOST` / `DVC_PORT` / `DVC_MODELS` / `DVC_MAX_BYTES` 可覆盖，便于测试。
+环境变量 `DVC_MODE` / `DVC_UPSTREAM` / `DVC_HOST` / `DVC_PORT` / `DVC_MODELS` / `DVC_MAX_BYTES` / `DVC_MAX_FRAMES` / `DVC_FPS` 可覆盖，便于测试。
 
 ## 在 DSH 里用
 
-1. **设置 → 模型 → 添加提供商 → 自定义模型 API**，Base URL 填
-   `http://127.0.0.1:8799/v1`，协议 OpenAI Chat Completions，key 随便填占位符。
-2. 获取模型列表（代理会转发 `/v1/models`）并保存模型。
-3. 聊天时把视频拖进对话框 / 用 `+` 上传 / 用 `@` 提及文件，然后提问。
-   DSH 会把它变成 `[File "..." (N bytes, sha256:...) ...]` 句柄或 `@path`，
-   插件把两种形态都改写成 `video_url`。
+1. 装插件、重启 DSH。
+2. **什么都不用改**：用现有 provider（本机 8088、局域网、隧道 URL 都行）选中模型，
+   拖视频 / `+` 上传 / `@` 提及，然后提问。插件把附件句柄或 `@视频路径` 改写为
+   `video_url`，请求照常发往你的 baseURL。
+3. 如果还想给非 DSH 客户端一个视频端点，proxy 模式会另外监听
+   `http://127.0.0.1:8799/v1`（上游默认本机 8088），把它当普通 OpenAI 兼容 provider 用即可。
 
 端点要真的接受 `video_url`（llama.cpp + 视频 mmproj，或本机 Basalt——已在
-Basalt 0.7.0 上实测）。端点的 `GET /v1/models`、`/props` 也原样透传，
-所以 `dsh-model-onboarding` 的能力同步对代理地址同样工作。
+Basalt 0.7.0 上实测）。
 
 ## 长视频怎么读（实测与文档）
 
@@ -74,8 +83,13 @@ Basalt 0.7.0 上实测）。端点的 `GET /v1/models`、`/props` 也原样透�
 
 ## 已验证（2026-12-07）
 
-- `node --test`：8 个用例全绿——文件句柄改写、`@path` 相对 cwd 解析、assistant 消息不改写、
-  超限/哈希不匹配降级为文本说明、模型 allowlist、`GET /v1/models` 透传、无匹配时 no-op。
+- `node --test`：14 个用例全绿——fetch 模式（句柄改写、`@path` 提及、非视频句柄放行、
+  restore、mode 校验）、proxy 模式（句柄改写、`@path` 相对 cwd 解析、assistant 消息不改写、
+  超限/哈希不匹配降级为文本说明、模型 allowlist、`GET /v1/models` 透传、无匹配时 no-op）。
+- **零配置实测（关键）**：headless DSH 的 provider baseURL 直接写隧道
+  `https://ai.u4123847.nyat.app:54401/v1`（映射 8088，没有本地 8799 provider），
+  只装本插件；`@C:\...\test-red.mp4` → `fetch interception on` → 模型看到红色帧、答「红色」。
+  证明「第二台装上重启就能发视频」成立，不需要端口/baseURL/隧道任何配置。
 - 真实 Basalt（`qwen4-35b-a3b-basalt-1m`，3 KB 纯红 2 秒 mp4）：
   - 非流式：`content: "Red"`，`prompt_tokens: 253`（视频真的进了模型输入）；
   - 流式：SSE 透传，`content: "Red"`，reasoning 71 字符；
@@ -85,10 +99,12 @@ Basalt 0.7.0 上实测）。端点的 `GET /v1/models`、`/props` 也原样透�
 
 ## 边界
 
-- 必须让 provider 的 baseURL 指向本代理（`http://127.0.0.1:8799/v1`），无法在 DSH 内部直接注入 video part。
+- fetch 模式依赖 pi-ai（OpenAI SDK）默认取 `globalThis.fetch`；如果以后上游改成传自定义
+  fetch，进程内拦截会失效，用 proxy 模式兜底（或等插件适配）。
+- proxy 模式需要 provider 的 baseURL 指向本代理，只适合非 DSH 客户端或显式配置的场景。
 - 只改写 user 消息；工具结果/助手消息里的路径不会被动。
 - 现有版本没有 client 面板（用 `settings.json` 配置）；也没有 audio part，先只做 video。
-- 大视频会显著增大请求体；`maxInlineBytes` 要低于网关的请求体上限。
+- 大视频会显著增大请求体；`maxInlineBytes` 要低于网关/隧道的请求体上限。
 - 上游必须从 Host 进程可达；鉴权头、SSE、错误原样透传。
 
 MIT。

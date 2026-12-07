@@ -36,10 +36,9 @@ export const VERSION = (() => {
   }
 })()
 
-const MEDIA_HINT = (
-  'Native video is attached directly as video_url content parts in this conversation. ' +
-  'Inspect those parts directly; do not run ffmpeg, extract frames, or transcribe audio to examine an attached file.'
-)
+const MEDIA_HINT =
+  'Native video is attached directly as video_url content parts in this conversation; ' +
+  'inspect those parts directly.'
 
 const VIDEO_EXTENSIONS = {
   '.mp4': 'video/mp4',
@@ -93,12 +92,16 @@ export function normalizeSettings(raw = {}, env = process.env) {
     models: Array.isArray(raw.models) ? raw.models.map(String) : [],
     maxInlineBytes: Number(env.DVC_MAX_BYTES ?? raw.maxInlineBytes ?? 128 * 1024 * 1024),
     maxBodyBytes: Number(raw.maxBodyBytes ?? 256 * 1024 * 1024),
-    // Sampling hints forwarded on each video part (llama.cpp/Basalt read them):
-    // `maxFrames` bounds the frames one video contributes, which also keeps a
-    // conversation under the engine's 256-picture cache limit (2 frames = 1
-    // picture, so <=256 frames is safe); 0 disables the hint.
-    maxFrames: Number(env.DVC_MAX_FRAMES ?? raw.maxFrames ?? 256),
+    // Sampling hints forwarded on each video part (llama.cpp/Basalt read them).
+    // Default 0: this channel is a serialiser, not a sampler — how many frames a
+    // video becomes is the endpoint's decision. Long-video recipes (e.g. the
+    // 256-picture cap of one local engine) belong in settings, not in defaults.
+    maxFrames: Number(env.DVC_MAX_FRAMES ?? raw.maxFrames ?? 0),
     fps: Number(env.DVC_FPS ?? raw.fps ?? 0),
+    // `@path` in prose is a *reference* ("here is the file"), not "show me the
+    // video". Only attachment handles are rewritten by default so the two
+    // intents stay distinguishable; `auto` also turns mentions into video input.
+    mentions: String(env.DVC_MENTIONS ?? raw.mentions ?? 'off'),
     // Inject a provenance note: duration/frame coverage and the source path, so
     // the model knows it sees sampled frames and can ask for a zoomed read.
     coverageNote: env.DVC_COVERAGE_NOTE === '0' ? false : raw.coverageNote !== false,
@@ -109,6 +112,7 @@ export function normalizeSettings(raw = {}, env = process.env) {
   if (!Number.isFinite(settings.listenPort) || settings.listenPort < 0) settings.listenPort = 8799
   if (!Number.isFinite(settings.maxFrames) || settings.maxFrames < 4) settings.maxFrames = 0
   if (settings.maxFrames > 768) settings.maxFrames = 768
+  if (!['off', 'auto'].includes(settings.mentions)) settings.mentions = 'off'
   if (!Number.isFinite(settings.fps) || settings.fps < 0) settings.fps = 0
   if (settings.fps > 60) settings.fps = 60
   return settings
@@ -231,7 +235,9 @@ async function videoPartFor(spec, settings, verifyIdentity) {
   return { part: { type: 'video_url', video_url: { url: `data:${mime};base64,${bytes.toString('base64')}` }, ...hint }, media }
 }
 
-async function rewriteMentionSegment(segment, info, settings, options, media) {
+async function rewriteMentionSegment(segment, info, settings, media) {
+  // Disabled by default: an `@` reference is not an instruction to show a video.
+  if (settings.mentions !== 'auto') return { parts: [{ type: 'text', text: segment }], changed: false }
   const parts = []
   let changed = false
   let last = 0
@@ -245,31 +251,18 @@ async function rewriteMentionSegment(segment, info, settings, options, media) {
     else if (info.cwd) resolved = resolvePath(info.cwd, candidate)
     else resolved = undefined
     if (resolved === undefined || settings.extensions[extname(resolved).toLowerCase()] === undefined) continue
-    if (options.videoCapable === false) {
-      media.push({ name: candidate, path: resolved })
-      const before = segment.slice(last, match.index)
-      if (before.length > 0) parts.push({ type: 'text', text: before })
-      parts.push({ type: 'text', text: match[0] })
-      last = match.index + match[0].length
-      changed = true
-      continue
-    }
     const result = await videoPartFor({ path: resolved, name: candidate }, settings, false)
-    if (result.part === undefined) {
-      // A video mention we could not attach (missing file, oversize, unreadable):
-      // leave the visible note in its place, mirroring the file-handle branch, so
-      // a dropped file is never silent.
-      const before = segment.slice(last, match.index)
-      if (before.length > 0) parts.push({ type: 'text', text: before })
-      parts.push({ type: 'text', text: result.text })
-      last = match.index + match[0].length
-      changed = true
-      continue
-    }
     const before = segment.slice(last, match.index)
     if (before.length > 0) parts.push({ type: 'text', text: before })
-    parts.push(result.part)
-    if (result.media !== undefined) media.push(result.media)
+    if (result.part !== undefined) {
+      parts.push(result.part)
+      if (result.media !== undefined) media.push(result.media)
+    } else {
+      // A video mention we could not attach (missing file, oversize, unreadable):
+      // leave a visible note in its place, mirroring the file-handle branch, so a
+      // dropped file is never silent.
+      parts.push({ type: 'text', text: result.text })
+    }
     last = match.index + match[0].length
     changed = true
   }
@@ -278,14 +271,14 @@ async function rewriteMentionSegment(segment, info, settings, options, media) {
   return { parts, changed }
 }
 
-async function rewriteContent(text, info, settings, options, media) {
+async function rewriteContent(text, info, settings, media) {
   const parts = []
   let changed = false
   let last = 0
   const re = new RegExp(FILE_HANDLE.source, 'g')
   let match
   while ((match = re.exec(text)) !== null) {
-    const segment = await rewriteMentionSegment(text.slice(last, match.index), info, settings, options, media)
+    const segment = await rewriteMentionSegment(text.slice(last, match.index), info, settings, media)
     if (segment.changed) changed = true
     parts.push(...segment.parts)
     const spec = {
@@ -294,48 +287,40 @@ async function rewriteContent(text, info, settings, options, media) {
       sha: match[3],
       path: unquoted(match[4]),
     }
-    if (options.videoCapable === false && settings.extensions[extname(spec.path).toLowerCase()] !== undefined) {
-      media.push({ name: spec.name, path: spec.path })
-      parts.push({ type: 'text', text: match[0] })
+    const result = await videoPartFor(spec, settings, true)
+    if (result.part !== undefined) {
+      parts.push(result.part)
+      if (result.media !== undefined) media.push(result.media)
+      changed = true
+    } else if (settings.extensions[extname(spec.path).toLowerCase()] !== undefined) {
+      // A declared video handle we could not attach: leave a visible note in its
+      // place so the model knows a file was dropped, and the user sees why.
+      parts.push({ type: 'text', text: result.text })
       changed = true
     } else {
-      const result = await videoPartFor(spec, settings, true)
-      if (result.part !== undefined) {
-        parts.push(result.part)
-        if (result.media !== undefined) media.push(result.media)
-        changed = true
-      } else if (settings.extensions[extname(spec.path).toLowerCase()] !== undefined) {
-        // A declared video handle we could not attach: leave a visible note in its
-        // place so the model knows a file was dropped, and the user sees why.
-        parts.push({ type: 'text', text: result.text })
-        changed = true
-      } else {
-        // Not a configured video format: keep the original handle text untouched.
-        parts.push({ type: 'text', text: match[0] })
-      }
+      // Not a configured video format: keep the original handle text untouched.
+      parts.push({ type: 'text', text: match[0] })
     }
     last = match.index + match[0].length
   }
-  const tail = await rewriteMentionSegment(text.slice(last), info, settings, options, media)
+  const tail = await rewriteMentionSegment(text.slice(last), info, settings, media)
   if (tail.changed) changed = true
   parts.push(...tail.parts)
   if (!changed) return { parts: [{ type: 'text', text }], changed: false }
   return { parts: parts.filter((part) => part.type !== 'text' || part.text.length > 0), changed: true }
 }
 
-function coverageNote(media, settings, videoCapable) {
+function coverageNote(media, settings) {
   if (settings.coverageNote === false || media.length === 0) return undefined
-  if (videoCapable === false) {
-    const paths = [...new Set(media.map((item) => item.path))].join(', ')
-    return `[Video note: this model cannot see video natively. Video file(s): ${paths}. Read them with the video_storyboard tool (video_storyboard / video_zoom), which samples frames into a timestamped grid; when the video has speech use ASR/transcript. Do not claim to have watched the video directly.]`
-  }
   const lines = media.map((item) => {
     const duration = item.durationSec ? `${item.durationSec.toFixed(1)}s` : 'duration unknown'
-    const frames = settings.maxFrames > 0 ? `at most ${settings.maxFrames} frames` : 'engine-default frames'
-    const interval = item.durationSec && settings.maxFrames > 0 ? ` (~1 frame every ${(item.durationSec / settings.maxFrames).toFixed(2)}s)` : ''
-    return `${item.name ?? item.path} (${duration}, ${frames}${interval}), source path ${item.path}`
+    const sampling =
+      settings.maxFrames > 0
+        ? `at most ${settings.maxFrames} frames${item.durationSec ? ` (~1 frame every ${(item.durationSec / settings.maxFrames).toFixed(2)}s)` : ''}`
+        : 'endpoint-default sampling'
+    return `${item.name ?? item.path} (${duration}, ${sampling}), source path ${item.path}`
   })
-  return `[Video input note: ${lines.join('; ')}. ${MEDIA_HINT} You do NOT see every frame; if you need detail at a specific time, state the timestamp and ask for a zoomed read (video_storyboard / video_zoom, or ffmpeg frame extraction on the source path).]`
+  return `[Video input note: ${lines.join('; ')}. ${MEDIA_HINT} You see sampled frames, not every frame.]`
 }
 
 function appendNote(message, note) {
@@ -358,10 +343,13 @@ function appendNote(message, note) {
 export async function rewriteRequestBody(request, settings, options = {}) {
   const messages = request?.messages
   if (!Array.isArray(messages)) return { changed: false, request, media: [], videoCapable: true }
+  // The endpoint does not declare video input: change nothing at all. The file
+  // handle/path reaches the model exactly as any other file would, and whatever
+  // tooling the agent preset has is the preset's business, not this channel's.
+  if (options.videoCapable === false) return { changed: false, request, media: [], videoCapable: false }
   if (settings.models.length > 0 && !settings.models.includes(String(request.model))) {
     return { changed: false, request, media: [], videoCapable: true }
   }
-  const effective = { videoCapable: options.videoCapable !== false }
   const info = { cwd: findCwd(messages) }
   const media = []
   let changed = false
@@ -369,7 +357,7 @@ export async function rewriteRequestBody(request, settings, options = {}) {
     if (message?.role !== 'user') continue
     const content = message.content
     if (typeof content === 'string') {
-      const result = await rewriteContent(content, info, settings, effective, media)
+      const result = await rewriteContent(content, info, settings, media)
       if (!result.changed) continue
       message.content = result.parts.length === 1 && result.parts[0].type === 'text' ? result.parts[0].text : result.parts
       changed = true
@@ -377,7 +365,7 @@ export async function rewriteRequestBody(request, settings, options = {}) {
       const next = []
       for (const part of content) {
         if (part?.type === 'text' && typeof part.text === 'string') {
-          const result = await rewriteContent(part.text, info, settings, effective, media)
+          const result = await rewriteContent(part.text, info, settings, media)
           if (result.changed) {
             next.push(...result.parts)
             changed = true
@@ -390,11 +378,11 @@ export async function rewriteRequestBody(request, settings, options = {}) {
     }
   }
   if (!changed && media.length === 0) {
-    return { changed: false, request, media, videoCapable: effective.videoCapable }
+    return { changed: false, request, media, videoCapable: true }
   }
   const lastUser = [...messages].reverse().find((message) => message?.role === 'user')
-  appendNote(lastUser, coverageNote(media, settings, effective.videoCapable))
-  return { changed: true, request, media, videoCapable: effective.videoCapable }
+  appendNote(lastUser, coverageNote(media, settings))
+  return { changed: true, request, media, videoCapable: true }
 }
 
 function mediaSummary(request) {
@@ -508,6 +496,13 @@ async function handleRequest(req, res, settings, upstream) {
           videoCapable,
           media: result.media.map((item) => ({ name: item.name, bytes: item.bytes, durationSec: item.durationSec, path: item.path })),
         })
+      } else if (videoCapable === false && shouldLog(`unsupported-model:${chatUrl}:${request.model}`)) {
+        await logEvent(settings, {
+          kind: 'skip-unsupported-model',
+          url: chatUrl,
+          model: request.model,
+          note: 'endpoint does not declare video input; request left untouched',
+        })
       }
     } catch {
       /* unparseable bodies are forwarded untouched */
@@ -552,9 +547,45 @@ export function listen(server, settings) {
 function maybeVideoBody(body, settings) {
   if (body.includes('verbatim read-only copy saved at')) return true
   if (!body.includes('@')) return false
-  const escaped = Object.keys(settings.extensions).map((ext) => ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-  if (escaped.length === 0) return false
-  return new RegExp(`(?:${escaped.join('|')})`, 'i').test(body)
+  const pattern = videoExtensionPattern(settings)
+  return pattern !== null && pattern.test(body)
+}
+
+const extensionPatterns = new WeakMap()
+
+function videoExtensionPattern(settings) {
+  let pattern = extensionPatterns.get(settings.extensions)
+  if (pattern === undefined) {
+    const escaped = Object.keys(settings.extensions).map((ext) => ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    pattern = escaped.length === 0 ? null : new RegExp(`(?:${escaped.join('|')})`, 'i')
+    extensionPatterns.set(settings.extensions, pattern)
+  }
+  return pattern
+}
+
+/** A file-attachment handle that names a video, whether or not the wording is the one we know. */
+function looksLikeDroppedVideoHandle(body, settings) {
+  if (!body.includes('[File "')) return false
+  const pattern = videoExtensionPattern(settings)
+  return pattern !== null && pattern.test(body)
+}
+
+/**
+ * Rate-limited diagnostics. These never touch the request: they exist so a
+ * silent no-op (endpoint without video, or DSH changing its attachment wording)
+ * shows up in the log instead of becoming "video just doesn't work".
+ */
+const diagnosticCooldown = new Map()
+
+function shouldLog(key, windowMs = 5 * 60 * 1000) {
+  const now = Date.now()
+  const last = diagnosticCooldown.get(key)
+  if (last !== undefined && now - last < windowMs) return false
+  diagnosticCooldown.set(key, now)
+  if (diagnosticCooldown.size > 64) {
+    for (const [entry, at] of diagnosticCooldown) if (now - at >= windowMs) diagnosticCooldown.delete(entry)
+  }
+  return true
 }
 
 /**
@@ -636,14 +667,23 @@ export function installFetchInterceptor(settings) {
         String(method ?? 'GET').toUpperCase() === 'POST' &&
         /\/chat\/completions(?:\?|$)/.test(url) &&
         init !== undefined &&
-        typeof init.body === 'string' &&
-        maybeVideoBody(init.body, settings)
+        typeof init.body === 'string'
       ) {
+        const namedVideo = maybeVideoBody(init.body, settings)
+        if (!namedVideo && looksLikeDroppedVideoHandle(init.body, settings) && shouldLog(`gate-miss:${url}`)) {
+          void logEvent(settings, {
+            kind: 'gate-miss',
+            url,
+            note: 'a file handle names a video but nothing was rewritten; DSH attachment wording may have changed',
+          })
+        }
         let request
-        try {
-          request = JSON.parse(init.body)
-        } catch {
-          request = undefined
+        if (namedVideo) {
+          try {
+            request = JSON.parse(init.body)
+          } catch {
+            request = undefined
+          }
         }
         if (request !== undefined) {
           const videoCapable = await modelAcceptsVideo(original, url, init.headers, request.model, settings)
@@ -656,6 +696,13 @@ export function installFetchInterceptor(settings) {
               model: request.model,
               videoCapable,
               media: result.media.map((item) => ({ name: item.name, bytes: item.bytes, durationSec: item.durationSec, path: item.path })),
+            })
+          } else if (videoCapable === false && shouldLog(`unsupported-model:${url}:${request.model}`)) {
+            void logEvent(settings, {
+              kind: 'skip-unsupported-model',
+              url,
+              model: request.model,
+              note: 'endpoint does not declare video input; request left untouched',
             })
           }
         }
@@ -677,9 +724,10 @@ export async function apply(ctx) {
   const settings = await loadSettings()
   const disposers = []
   console.log(
-    '[video-channel] v%s loaded (mode=%s, maxFrames=%s, fps=%s, maxInlineBytes=%s)',
+    '[video-channel] v%s loaded (mode=%s, mentions=%s, maxFrames=%s, fps=%s, maxInlineBytes=%s)',
     VERSION,
     settings.mode,
+    settings.mentions,
     settings.maxFrames,
     settings.fps === 0 ? 'auto' : settings.fps,
     settings.maxInlineBytes,
@@ -688,6 +736,7 @@ export async function apply(ctx) {
     kind: 'startup',
     version: VERSION,
     mode: settings.mode,
+    mentions: settings.mentions,
     upstream: settings.upstream,
     listenPort: settings.listenPort,
     maxInlineBytes: settings.maxInlineBytes,

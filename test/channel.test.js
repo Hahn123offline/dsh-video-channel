@@ -78,7 +78,7 @@ test('file handle is rewritten into a video_url part and the response streams th
     const video = parts.find((part) => part.type === 'video_url')
     assert.ok(video, 'video_url part present')
     assert.ok(video.video_url.url.startsWith('data:video/mp4;base64,'))
-    assert.equal(video.max_frames, 256, 'sampling hint bounds long videos')
+    assert.equal(video.max_frames, undefined, 'no sampling hint unless configured')
     assert.equal(Buffer.from(video.video_url.url.split(',')[1], 'base64').toString('utf8'), SAMPLE.toString('utf8'))
     assert.ok(!JSON.stringify(sent).includes('verbatim read-only copy saved at'), 'handle text is gone')
     assert.ok(parts.some((part) => part.type === 'text' && /Native video is attached directly/.test(part.text)))
@@ -89,10 +89,10 @@ test('file handle is rewritten into a video_url part and the response streams th
   }
 })
 
-test('@path mention resolves against the working directory', async () => {
+test('@path mention resolves against the working directory when mentions=auto', async () => {
   const { dir } = await fixture()
   const upstream = await fakeUpstream()
-  const channel = await startChannel(upstream.upstream)
+  const channel = await startChannel(upstream.upstream, { mentions: 'auto' })
   try {
     await fetch(`http://127.0.0.1:${channel.port}/v1/chat/completions`, {
       method: 'POST',
@@ -232,11 +232,42 @@ test('an @mention that cannot be attached leaves a note in place of the mention'
     model: 'm',
     messages: [{ role: 'user', content: `看看 @${missing} 是什么` }],
   }
-  const result = await rewriteRequestBody(request, normalizeSettings({}, {}))
+  const result = await rewriteRequestBody(request, normalizeSettings({ mentions: 'auto' }, {}))
   assert.equal(result.changed, true)
   const text = JSON.stringify(request.messages[0].content)
   assert.match(text, /file not found/)
   assert.ok(!text.includes('"type":"video_url"'))
+})
+
+test('a video @mention is left as a path reference by default', async () => {
+  const { file } = await fixture()
+  const request = {
+    model: 'm',
+    messages: [{ role: 'user', content: `这个文件 @${file} 怎么用 ffmpeg 处理？` }],
+  }
+  const result = await rewriteRequestBody(request, normalizeSettings({}, {}))
+  assert.equal(result.changed, false)
+  assert.equal(typeof request.messages[0].content, 'string')
+  assert.match(request.messages[0].content, /@/)
+})
+
+test('an endpoint without video gets no rewrite and no injected note', async () => {
+  const { file, sha } = await fixture()
+  const handle = handleText(file, sha)
+  const request = { model: 'm', messages: [{ role: 'user', content: handle }] }
+  const result = await rewriteRequestBody(request, normalizeSettings({}, {}), { videoCapable: false })
+  assert.equal(result.changed, false)
+  assert.equal(request.messages[0].content, handle, 'handle text is preserved verbatim')
+  assert.equal(JSON.stringify(request).includes('"type":"video_url"'), false)
+  assert.equal(JSON.stringify(request).includes('Video input note'), false)
+})
+
+test('defaults are those of a serialiser, not a sampler', () => {
+  const defaults = normalizeSettings({}, {})
+  assert.equal(defaults.mentions, 'off')
+  assert.equal(defaults.maxFrames, 0)
+  assert.equal(defaults.fps, 0)
+  assert.equal(normalizeSettings({ maxFrames: 256 }, {}).maxFrames, 256)
 })
 
 test('the running build reports its own version', async () => {

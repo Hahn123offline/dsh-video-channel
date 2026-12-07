@@ -90,12 +90,33 @@ test('a non-video file handle is left alone', async () => {
   }
 })
 
-test('an @path mention of a local video triggers rewriting too', async () => {
+test('an @path mention is a path reference and stays untouched by default', async () => {
   const { file } = await fixture()
   const realFetch = globalThis.fetch
   try {
     const calls = captureFetch()
     const restore = installFetchInterceptor(normalizeSettings({}, {}))
+    const body = JSON.stringify({
+      model: 'm',
+      messages: [
+        { role: 'system', content: `Current working directory: ${JSON.stringify(file.replace(/[^\\/]+$/, ''))}` },
+        { role: 'user', content: `看看 @clip.mp4 是什么颜色` },
+      ],
+    })
+    await globalThis.fetch('https://gateway.test/v1/chat/completions', { method: 'POST', body })
+    assert.equal(calls[0].init.body, body, 'request left byte-identical')
+    restore()
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('mentions=auto turns an @path mention of a local video into video input', async () => {
+  const { file } = await fixture()
+  const realFetch = globalThis.fetch
+  try {
+    const calls = captureFetch()
+    const restore = installFetchInterceptor(normalizeSettings({ mentions: 'auto' }, {}))
     const body = JSON.stringify({
       model: 'm',
       messages: [
@@ -114,7 +135,7 @@ test('an @path mention of a local video triggers rewriting too', async () => {
   }
 })
 
-test('a quoted @mention with spaces in the path is rewritten', async () => {
+test('a quoted @mention with spaces in the path is rewritten when mentions=auto', async () => {
   // DSH's reference syntax quotes paths that contain spaces. On the wire the
   // body is JSON-escaped, which used to defeat the raw-body pre-filter for
   // exactly this shape: `@\"path\"` missed the quoted branch, and the unquoted
@@ -125,7 +146,7 @@ test('a quoted @mention with spaces in the path is rewritten', async () => {
   const realFetch = globalThis.fetch
   try {
     const calls = captureFetch()
-    const restore = installFetchInterceptor(normalizeSettings({}, {}))
+    const restore = installFetchInterceptor(normalizeSettings({ mentions: 'auto' }, {}))
     await globalThis.fetch('https://quoted-mention.test/v1/chat/completions', {
       method: 'POST',
       body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: `@"${file}" 这个视频是什么颜色` }] }),
@@ -150,7 +171,7 @@ test('an @mention over the inline limit leaves a visible note instead of passing
   const realFetch = globalThis.fetch
   try {
     const calls = captureFetch()
-    const restore = installFetchInterceptor(normalizeSettings({ maxInlineBytes: 4 }, {}))
+    const restore = installFetchInterceptor(normalizeSettings({ maxInlineBytes: 4, mentions: 'auto' }, {}))
     const body = JSON.stringify({ model: 'm', messages: [{ role: 'user', content: `@"${file}" 看看这个` }] })
     await globalThis.fetch('https://oversize-mention.test/v1/chat/completions', { method: 'POST', body })
     const chatCall = calls.find((call) => call.init?.body !== undefined)
@@ -165,7 +186,7 @@ test('an @mention over the inline limit leaves a visible note instead of passing
   }
 })
 
-test('the rewritten request carries a provenance note about sampling', async () => {
+test('the rewritten request carries a factual provenance note about sampling', async () => {
   const { file, sha } = await fixture()
   const realFetch = globalThis.fetch
   try {
@@ -176,17 +197,39 @@ test('the rewritten request carries a provenance note about sampling', async () 
       body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: handleText(file, sha) }] }),
     })
     const parts = JSON.parse(calls[0].init.body).messages[0].content
-    const note = parts.find((part) => part.type === 'text' && part.text.includes('You do NOT see every frame'))
+    const note = parts.find((part) => part.type === 'text' && part.text.includes('You see sampled frames'))
     assert.ok(note, 'coverage note present')
     assert.match(note.text, /at most 128 frames/)
     assert.match(note.text, /source path/)
+    assert.equal(/video_storyboard|video_zoom|ASR/.test(note.text), false, 'no tool or service names')
     restore()
   } finally {
     globalThis.fetch = realFetch
   }
 })
 
-test('a model whose listing lacks video gets a storyboard hint instead of video_url', async () => {
+test('with no sampling configured the note says the endpoint decides', async () => {
+  const { file, sha } = await fixture()
+  const realFetch = globalThis.fetch
+  try {
+    const calls = captureFetch()
+    const restore = installFetchInterceptor(normalizeSettings({}, {}))
+    await globalThis.fetch('https://gateway.test/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: handleText(file, sha) }] }),
+    })
+    const parts = JSON.parse(calls[0].init.body).messages[0].content
+    const note = parts.find((part) => part.type === 'text' && part.text.includes('Video input note'))
+    assert.ok(note, 'coverage note present')
+    assert.match(note.text, /endpoint-default sampling/)
+    assert.equal(parts.some((part) => part.type === 'video_url' && part.max_frames !== undefined), false)
+    restore()
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('a model whose listing lacks video is left completely untouched', async () => {
   const { file, sha } = await fixture()
   const realFetch = globalThis.fetch
   try {
@@ -203,13 +246,9 @@ test('a model whose listing lacks video gets a storyboard hint instead of video_
       return new Response('ok')
     }
     const restore = installFetchInterceptor(normalizeSettings({}, {}))
-    await globalThis.fetch('https://no-video.test/v1/chat/completions', {
-      method: 'POST',
-      body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: handleText(file, sha) }] }),
-    })
-    const parts = JSON.parse(calls[0].init.body).messages[0].content
-    assert.equal(JSON.stringify(parts).includes('"type":"video_url"'), false)
-    assert.match(JSON.stringify(parts), /video_storyboard/)
+    const body = JSON.stringify({ model: 'm', messages: [{ role: 'user', content: handleText(file, sha) }] })
+    await globalThis.fetch('https://no-video.test/v1/chat/completions', { method: 'POST', body })
+    assert.equal(calls[0].init.body, body, 'no rewrite, no injected note, no tool names')
     restore()
   } finally {
     globalThis.fetch = realFetch

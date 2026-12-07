@@ -1,65 +1,48 @@
 /**
- * dsh-video-channel client half: a drop chooser for video files.
+ * dsh-video-channel client half: a two-way drop surface for video files.
  *
  * On this DSH version a dropped non-image file becomes an `@relative/path`
  * reference in the draft (the Desktop path bridge), so "drag a video in" and
- * "reference a video file" are the same gesture. This chooser makes the intent
- * explicit at drop time:
+ * "reference a video file" are the same gesture. While a video is dragged over
+ * the page this plugin replaces the shipped drop hint with a split surface:
  *
- *   @提到  → insert the quoted path as text; the file stays a path reference
- *   传视频 → re-drop the file without its host path, so the composer uploads it
- *             as an attachment; the Host half then sends it as video_url
+ *   top half    → the drop passes through to the composer: an @path reference
+ *   bottom half → the file is re-dropped without its host path, so the
+ *                 composer uploads it and the Host half sends it as video_url
  *
- * Only video drops into the composer that owns this entry are intercepted;
- * every other drag and drop keeps the shipped behavior. The panel shows the
- * first frame of the dropped video, decoded by the browser from the File.
+ * The shape of the drop (position) picks the intent, so no follow-up click is
+ * needed. Only a drop whose files are ALL video files is taken over; every
+ * other drop, and every non-video drag, keeps the shipped behavior.
  *
- * The bundle is a lazy factory registered with the module loader; the id must
- * equal the package name. Object URLs and listeners are released on unmount or
- * when the choice is settled.
+ * The overlay is a singleton: one module-level controller owns the window
+ * listeners and the drop decision, and only the first mounted slot entry
+ * renders the surface (portal to document.body). Object URLs and listeners are
+ * released on unmount.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-video-channel',
   factory(require) {
     const React = require('react')
+    const { createPortal } = require('react-dom')
     const h = React.createElement
 
     const VIDEO_EXTENSION = /\.(mp4|m4v|mov|webm|mkv|avi|mpg|mpeg|ts|m2ts|flv|wmv|ogv|3gp)$/i
-    // Set while the chooser re-dispatches its own drop: the capture listener
-    // must not take that synthetic event back.
-    let synthesizing = false
     const CARD_SELECTOR = '[data-composer-card]'
 
     const DICTS = {
       zh: {
-        title: '这个视频怎么给模型？',
-        dropHint: '其它类型的文件仍按原来的方式处理。',
-        mention: '@提到',
-        mentionHint: '只把路径放进输入框，模型按普通文件读，不发送视频',
-        attach: '传视频',
-        attachHint: '作为附件上传；支持视频输入的模型可以直接看',
-        cancel: '取消',
-        noPath: '浏览器里拿不到本地路径，只能「传视频」',
-        notPlain: '当前正在发送，暂时不能添加',
-        changed: '输入框刚变化过，请再试一次',
-        failed: '没有找到上传入口，请用 + 按钮添加视频',
-        count: '{count} 个视频',
-        preview: '首帧预览',
+        topLabel: '引用',
+        topHint: '拖到上半部分：只把路径放进输入框，模型按普通文件读',
+        bottomLabel: '直发',
+        bottomHint: '拖到下半部分：作为附件上传，支持视频的模型可以直接看',
+        release: '松开即执行 · Esc 取消',
       },
       en: {
-        title: 'How should the model get this video?',
-        dropHint: 'Other file types keep the shipped behavior.',
-        mention: '@mention',
-        mentionHint: 'Insert the path only; the model reads it as an ordinary file, no video',
-        attach: 'Send video',
-        attachHint: 'Upload as an attachment; video-capable models can watch it',
-        cancel: 'Cancel',
-        noPath: 'No local path in the browser; only “Send video” is available',
-        notPlain: 'A message is being sent; adding is unavailable right now',
-        changed: 'The draft just changed; please try again',
-        failed: 'Upload entry not found; add the video with the + button',
-        count: '{count} videos',
-        preview: 'First frame',
+        topLabel: 'Reference',
+        topHint: 'Drop in the top half: inserts the path; the model reads it as an ordinary file',
+        bottomLabel: 'Send video',
+        bottomHint: 'Drop in the bottom half: uploads as an attachment; video-capable models can watch it',
+        release: 'Release to apply · Esc cancels',
       },
     }
 
@@ -74,11 +57,7 @@ window.__ModuleLoader__.load({
 
     function makeT() {
       const dict = DICTS[currentLang()] ?? DICTS.zh
-      return (key, params) => {
-        const template = dict[key] ?? key
-        if (params === undefined) return template
-        return template.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match))
-      }
+      return (key) => dict[key] ?? key
     }
 
     function isVideoFile(file) {
@@ -87,334 +66,285 @@ window.__ModuleLoader__.load({
       return VIDEO_EXTENSION.test(typeof file.name === 'string' ? file.name : '')
     }
 
-    /** The Desktop bridge that turns a dropped File into its absolute path. */
-    function hostPathOf(file) {
+    /** A File rebuilt from the dropped one carries no host path, so the composer uploads it. */
+    function dispatchUpload(card, files) {
+      const lifted = files.map((file) => new File([file], file.name, {
+        type: file.type,
+        lastModified: file.lastModified,
+      }))
+      const transfer = new DataTransfer()
+      for (const file of lifted) transfer.items.add(file)
+      const event = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer })
+      card.dispatchEvent(event)
+    }
+
+    /** Card of the composer under the pointer, or the first mounted composer. */
+    function cardAt(clientX, clientY) {
+      let closest = null
       try {
-        const bridge = window.__DSH_HOST_PATHS__
-        const path = bridge !== undefined && bridge !== null && typeof bridge.pathFor === 'function'
-          ? bridge.pathFor(file)
-          : ''
-        return typeof path === 'string' ? path : ''
+        const element = typeof document.elementFromPoint === 'function'
+          ? document.elementFromPoint(clientX, clientY)
+          : null
+        if (element instanceof Element) closest = element.closest(CARD_SELECTOR)
       } catch {
-        return ''
+        closest = null
       }
+      return closest ?? document.querySelector(CARD_SELECTOR)
     }
 
-    function mentionText(paths) {
-      return paths.map((path) => `@"${path.replace(/"/g, '\\"')}"`).join(' ') + ' '
-    }
+    /**
+     * One singleton for the whole page: window listeners, the split state, and
+     * the drop decision. Slot entries subscribe to be told when to render; only
+     * the elected (first) subscriber renders, so N mounted composers still show
+     * one surface and take one decision.
+     */
+    function createDropController() {
+      const subscribers = new Map()
+      let nextId = 0
+      let snapshot = { visible: false, half: 'bottom', leader: undefined }
+      let installed = false
+      let depth = 0
+      let synthesizing = false
+      let hideTimer = null
 
-    function releaseUrls(urls) {
-      for (const url of urls) {
-        try {
-          URL.revokeObjectURL(url)
-        } catch {
-          /* already released */
-        }
-      }
-    }
-
-    function composerCardOf(node) {
-      if (!(node instanceof Element)) return null
-      return node.closest(CARD_SELECTOR)
-    }
-
-    const PANEL = {
-      position: 'absolute',
-      bottom: 'calc(100% + 8px)',
-      left: 0,
-      right: 0,
-      margin: '0 auto',
-      width: 'min(560px, 100%)',
-      pointerEvents: 'auto',
-      boxSizing: 'border-box',
-      padding: '12px',
-      borderRadius: 'var(--dsw-radius-panel, 16px)',
-      border: '1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.35))',
-      background: 'var(--dsw-specific-input-major, var(--dsw-alias-bg-elevated, #232323))',
-      color: 'var(--dsw-alias-label-primary, inherit)',
-      boxShadow: 'var(--dsw-elevation-soft, 0 10px 30px rgba(0, 0, 0, 0.35))',
-      fontFamily: 'var(--dsw-font-family, inherit)',
-      fontSize: 13,
-      lineHeight: '20px',
-    }
-
-    function optionRow(t, { label, hint, disabled, onPick }) {
-      return h(
-        'button',
-        {
-          type: 'button',
-          disabled,
-          onClick: onPick,
-          style: {
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'flex-start',
-            gap: 2,
-            width: '100%',
-            padding: '8px 10px',
-            marginTop: 8,
-            borderRadius: 'var(--dsw-radius-md, 10px)',
-            border: '1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.3))',
-            background: 'transparent',
-            color: 'inherit',
-            textAlign: 'left',
-            cursor: disabled ? 'not-allowed' : 'pointer',
-            opacity: disabled ? 0.5 : 1,
-          },
-        },
-        h('span', { style: { fontSize: 13, fontWeight: 600 } }, label),
-        h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary, inherit)', opacity: 0.8 } }, hint),
-      )
-    }
-
-    function VideoDropChooser(props) {
-      const t = React.useMemo(makeT, [])
-      const inputActions = props.inputActions
-      const sessionId = props.sessionId
-      const phase = typeof props.useInput === 'function' ? props.useInput((state) => state.phase) : 'plain'
-      const canEdit = phase === 'plain'
-      const [pending, setPending] = React.useState(null)
-      const [notice, setNotice] = React.useState(null)
-      const wrapperRef = React.useRef(null)
-      const pendingRef = React.useRef(null)
-      pendingRef.current = pending
-      const canEditRef = React.useRef(canEdit)
-      canEditRef.current = canEdit
-      const tRef = React.useRef(t)
-      tRef.current = t
-
-      const clearPending = React.useCallback(() => {
-        const current = pendingRef.current
-        if (current !== null) releaseUrls(current.urls)
-        pendingRef.current = null
-        setPending(null)
-        setNotice(null)
-      }, [])
-
-      // The drop listeners live for one mounted entry: the window capture layer
-      // runs before the shipped document-level drop handler, and only a video
-      // drop into THIS composer is taken over. Everything else passes through.
-      React.useEffect(() => {
-        const card = composerCardOf(wrapperRef.current)
-        if (card === null) return undefined
-        let depth = 0
-
-        const transferOf = (event) => (synthesizing ? null : (event.dataTransfer ?? null))
-        const hasFiles = (transfer) => transfer !== null && Array.from(transfer.types ?? []).includes('Files')
-        // During dragenter/dragover the files are not readable yet; the items'
-        // MIME types are the only signal, and an empty type may still be a
-        // configured video extension name we cannot see until drop.
-        const maybeVideoTransfer = (transfer) => {
-          const items = Array.from(transfer.items ?? [])
-          if (items.length === 0) return false
-          return items.some((item) => item.kind === 'file' && (item.type.startsWith('video/') || item.type === ''))
-        }
-        const ours = (event) => composerCardOf(event.target) === card
-        const take = (event) => {
-          event.preventDefault()
-          event.stopPropagation()
-        }
-        const videoDrag = (event) => {
-          const transfer = transferOf(event)
-          return transfer !== null && hasFiles(transfer) && maybeVideoTransfer(transfer) && ours(event)
-        }
-
-        const onDragEnter = (event) => {
-          if (!videoDrag(event)) return
-          take(event)
-          depth += 1
-        }
-        const onDragOver = (event) => {
-          if (!videoDrag(event)) return
-          take(event)
-          const transfer = event.dataTransfer
-          if (transfer !== null && transfer !== undefined) transfer.dropEffect = 'copy'
-        }
-        const onDragLeave = (event) => {
-          if (!videoDrag(event)) return
-          take(event)
-          depth = Math.max(0, depth - 1)
-        }
-        const onDrop = (event) => {
-          if (synthesizing) return
-          const transfer = event.dataTransfer
-          if (transfer === null || transfer === undefined || !hasFiles(transfer) || !ours(event)) return
-          const all = Array.from(transfer.files ?? [])
-          const files = all.filter(isVideoFile)
-          // A mixed batch keeps the shipped behavior for everything in it: the
-          // chooser must never swallow the non-video files of the same drop.
-          if (files.length === 0 || files.length !== all.length) return
-          take(event)
-          depth = 0
-          const previous = pendingRef.current
-          if (previous !== null) releaseUrls(previous.urls)
-          const urls = []
-          for (const file of files) {
-            try {
-              urls.push(URL.createObjectURL(file))
-            } catch {
-              urls.push('')
-            }
+      const emit = () => {
+        for (const listener of subscribers.values()) {
+          try {
+            listener()
+          } catch {
+            /* a broken subscriber must not break the drop */
           }
-          setNotice(canEditRef.current ? null : tRef.current('notPlain'))
-          const next = { files, urls }
-          pendingRef.current = next
-          setPending(next)
         }
+      }
+      const publish = (patch) => {
+        const next = { ...snapshot, ...patch }
+        if (next.visible === snapshot.visible && next.half === snapshot.half && next.leader === snapshot.leader) return
+        snapshot = next
+        emit()
+      }
+      const keepAlive = () => {
+        if (hideTimer === null) return
+        clearTimeout(hideTimer)
+        hideTimer = null
+      }
+      const scheduleHide = () => {
+        keepAlive()
+        hideTimer = setTimeout(() => {
+          hideTimer = null
+          depth = 0
+          publish({ visible: false })
+        }, 250)
+      }
+      const halfAt = (clientY) => (clientY < window.innerHeight / 2 ? 'top' : 'bottom')
+      const transferOf = (event) => event.dataTransfer ?? null
+      const isFileDrag = (transfer) => transfer !== null && Array.from(transfer.types ?? []).includes('Files')
+      // During dragenter/dragover the files are not readable yet: the items'
+      // MIME types are the only signal, and an empty type may still be a
+      // configured video by extension name.
+      const mayBeVideo = (transfer) => {
+        const items = Array.from(transfer?.items ?? [])
+        return items.some((item) => item.kind === 'file' && (item.type === '' || item.type.startsWith('video/')))
+      }
+      const reset = () => {
+        keepAlive()
+        depth = 0
+        publish({ visible: false })
+      }
+      const onDragEnter = (event) => {
+        const transfer = transferOf(event)
+        if (!isFileDrag(transfer) || !mayBeVideo(transfer)) return
+        keepAlive()
+        depth += 1
+        event.preventDefault()
+        event.stopPropagation()
+        publish({ visible: true, half: halfAt(event.clientY) })
+      }
+      const onDragOver = (event) => {
+        const transfer = transferOf(event)
+        if (!isFileDrag(transfer) || !mayBeVideo(transfer)) return
+        keepAlive()
+        event.preventDefault()
+        event.stopPropagation()
+        if (transfer !== null) transfer.dropEffect = 'copy'
+        publish({ visible: true, half: halfAt(event.clientY) })
+      }
+      const onDragLeave = (event) => {
+        if (!snapshot.visible) return
+        if (!isFileDrag(transferOf(event))) return
+        depth = Math.max(0, depth - 1)
+        const leftViewport = event.clientX <= 0 || event.clientY <= 0
+          || event.clientX >= window.innerWidth || event.clientY >= window.innerHeight
+        // A drag that leaves the window never reports dragend here; hide after
+        // a beat unless another dragover keeps the surface alive.
+        if (leftViewport || depth === 0 || event.target === document.documentElement || event.target === document.body) {
+          scheduleHide()
+        }
+      }
+      const onDragEnd = () => reset()
+      const onKeyDown = (event) => {
+        if (snapshot.visible && event.key === 'Escape') reset()
+      }
+      const onDrop = (event) => {
+        if (synthesizing) return
+        const transfer = transferOf(event)
+        if (!isFileDrag(transfer)) return
+        const files = Array.from(transfer.files ?? [])
+        const videos = files.filter(isVideoFile)
+        // Mixed or non-video batches keep the shipped behavior untouched.
+        if (videos.length === 0 || videos.length !== files.length) {
+          reset()
+          return
+        }
+        const half = halfAt(event.clientY)
+        const card = cardAt(event.clientX, event.clientY)
+        reset()
+        // Top half (reference) is the shipped drop: let it reach the composer.
+        if (half === 'top' || card === null) return
+        event.preventDefault()
+        event.stopPropagation()
+        synthesizing = true
+        try {
+          dispatchUpload(card, videos)
+        } catch {
+          /* the shipped handler simply never sees this drop */
+        } finally {
+          synthesizing = false
+        }
+      }
 
+      const install = () => {
+        if (installed) return
+        installed = true
         window.addEventListener('dragenter', onDragEnter, true)
         window.addEventListener('dragover', onDragOver, true)
         window.addEventListener('dragleave', onDragLeave, true)
         window.addEventListener('drop', onDrop, true)
-        return () => {
-          window.removeEventListener('dragenter', onDragEnter, true)
-          window.removeEventListener('dragover', onDragOver, true)
-          window.removeEventListener('dragleave', onDragLeave, true)
-          window.removeEventListener('drop', onDrop, true)
-          const current = pendingRef.current
-          if (current !== null) {
-            releaseUrls(current.urls)
-            pendingRef.current = null
-          }
-        }
-      }, [])
-
-      // A session switch must not leave a chooser pointing at the previous one.
-      React.useEffect(() => {
-        clearPending()
-      }, [sessionId, clearPending])
-
-      React.useEffect(() => {
-        if (pending === null) return undefined
-        const onKeyDown = (event) => {
-          if (event.key === 'Escape') {
-            event.preventDefault()
-            clearPending()
-          }
-        }
+        window.addEventListener('dragend', onDragEnd, true)
         window.addEventListener('keydown', onKeyDown, true)
-        return () => window.removeEventListener('keydown', onKeyDown, true)
-      }, [pending, clearPending])
-
-      const chooseMention = () => {
-        if (pending === null || inputActions === undefined) return
-        const paths = pending.files.map(hostPathOf)
-        if (paths.some((path) => path === '')) {
-          setNotice(t('noPath'))
-          return
-        }
-        try {
-          const span = inputActions.captureInsertion()
-          if (inputActions.insertText(mentionText(paths), span) !== true) {
-            setNotice(t('changed'))
-            return
-          }
-        } catch {
-          setNotice(t('changed'))
-          return
-        }
-        clearPending()
+      }
+      const uninstall = () => {
+        if (!installed) return
+        installed = false
+        window.removeEventListener('dragenter', onDragEnter, true)
+        window.removeEventListener('dragover', onDragOver, true)
+        window.removeEventListener('dragleave', onDragLeave, true)
+        window.removeEventListener('drop', onDrop, true)
+        window.removeEventListener('dragend', onDragEnd, true)
+        window.removeEventListener('keydown', onKeyDown, true)
+        reset()
       }
 
-      const chooseAttach = () => {
-        if (pending === null) return
-        const card = composerCardOf(wrapperRef.current)
-        if (card === null) {
-          setNotice(t('failed'))
-          return
-        }
-        try {
-          const lifted = pending.files.map((file) => new File([file], file.name, {
-            type: file.type,
-            lastModified: file.lastModified,
-          }))
-          const transfer = new DataTransfer()
-          for (const file of lifted) transfer.items.add(file)
-          // The shipped handler reads a host path from the File: a File built
-          // here has none, so the composer uploads instead of making a mention.
-          const event = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer })
-          synthesizing = true
-          try {
-            card.dispatchEvent(event)
-          } finally {
-            synthesizing = false
+      return {
+        nextId: () => ++nextId,
+        getSnapshot: () => snapshot,
+        subscribe(id, listener) {
+          subscribers.set(id, listener)
+          if (snapshot.leader === undefined) publish({ leader: id })
+          install()
+          return () => {
+            subscribers.delete(id)
+            if (snapshot.leader === id) {
+              const next = subscribers.keys().next().value
+              publish({ leader: next })
+            }
+            if (subscribers.size === 0) uninstall()
           }
-        } catch {
-          setNotice(t('failed'))
-          return
-        }
-        clearPending()
+        },
       }
+    }
 
-      if (pending === null) return h('div', { ref: wrapperRef, style: { display: 'none' } })
+    const controller = createDropController()
 
-      const first = pending.files[0]
-      const preview = pending.urls[0]
-      const previewNode = preview !== undefined && preview !== ''
-        ? h('video', {
-          src: `${preview}#t=0.1`,
-          muted: true,
-          playsInline: true,
-          preload: 'metadata',
-          'aria-label': t('preview'),
-          style: { width: 96, height: 54, objectFit: 'contain', borderRadius: 8, background: 'rgba(0, 0, 0, 0.35)', flex: 'none' },
-        })
-        : h('div', { style: { width: 96, height: 54, borderRadius: 8, background: 'rgba(127, 127, 127, 0.2)', flex: 'none' } })
+    const MASK = {
+      position: 'fixed',
+      inset: 0,
+      zIndex: 1000,
+      display: 'flex',
+      flexDirection: 'column',
+      pointerEvents: 'none',
+      fontFamily: 'var(--dsw-font-family, inherit)',
+      background: 'var(--dsw-alias-bg-mask-drop, rgba(0, 0, 0, 0.45))',
+      backdropFilter: 'blur(6px)',
+      WebkitBackdropFilter: 'blur(6px)',
+    }
 
-      return h(
-        'div',
-        { ref: wrapperRef, style: { position: 'relative', height: 0 } },
+    function halfStyle(active) {
+      return {
+        flex: '1 1 50%',
+        minHeight: 0,
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 8,
+        margin: 12,
+        borderRadius: 'var(--dsw-radius-panel, 16px)',
+        border: active
+          ? '2px solid var(--dsw-alias-state-business-primary, #3964FE)'
+          : '2px dashed var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.5))',
+        background: active
+          ? 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #3964FE) 16%, transparent)'
+          : 'transparent',
+        color: active
+          ? 'var(--dsw-alias-label-primary, inherit)'
+          : 'var(--dsw-alias-label-secondary, inherit)',
+        opacity: active ? 1 : 0.75,
+        transition: 'background-color 120ms ease, opacity 120ms ease',
+        textAlign: 'center',
+        padding: '0 24px',
+      }
+    }
+
+    const LABEL = { fontSize: 20, fontWeight: 600, lineHeight: '28px' }
+    const HINT = { fontSize: 13, lineHeight: '20px', maxWidth: 520, opacity: 0.85 }
+
+    function DropSurface({ half, t }) {
+      return createPortal(
         h(
           'div',
-          { style: PANEL, 'data-video-channel-chooser': '' },
+          { style: MASK, 'data-video-channel-surface': '' },
           h(
             'div',
-            { style: { display: 'flex', gap: 10, alignItems: 'center' } },
-            previewNode,
-            h(
-              'div',
-              { style: { minWidth: 0 } },
-              h('div', { style: { fontSize: 13, fontWeight: 600 } }, t('title')),
-              h(
-                'div',
-                { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary, inherit)', opacity: 0.8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-                pending.files.length > 1 ? `${first?.name ?? ''} · ${t('count', { count: pending.files.length })}` : (first?.name ?? ''),
-              ),
-            ),
+            { style: halfStyle(half === 'top') },
+            h('div', { style: LABEL }, t('topLabel')),
+            h('div', { style: HINT }, t('topHint')),
           ),
-          optionRow(t, {
-            label: t('mention'),
-            hint: t('mentionHint'),
-            disabled: !canEdit || inputActions === undefined,
-            onPick: chooseMention,
-          }),
-          optionRow(t, {
-            label: t('attach'),
-            hint: t('attachHint'),
-            disabled: !canEdit,
-            onPick: chooseAttach,
-          }),
           h(
             'div',
-            { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 8 } },
-            h(
-              'span',
-              { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary, inherit)', opacity: 0.8 } },
-              notice ?? t('dropHint'),
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: clearPending,
-                style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12, opacity: 0.75, flex: 'none' },
+            { style: halfStyle(half === 'bottom') },
+            h('div', { style: LABEL }, t('bottomLabel')),
+            h('div', { style: HINT }, t('bottomHint')),
+          ),
+          h(
+            'div',
+            {
+              style: {
+                position: 'absolute',
+                left: 0,
+                right: 0,
+                bottom: 12,
+                textAlign: 'center',
+                fontSize: 12,
+                color: 'var(--dsw-alias-label-tertiary, inherit)',
+                opacity: 0.8,
               },
-              t('cancel'),
-            ),
+            },
+            t('release'),
           ),
         ),
+        document.body,
       )
+    }
+
+    function VideoDropSurface() {
+      const idRef = React.useRef(0)
+      if (idRef.current === 0) idRef.current = controller.nextId()
+      const [state, setState] = React.useState(() => controller.getSnapshot())
+      React.useEffect(() => controller.subscribe(idRef.current, () => {
+        setState(controller.getSnapshot())
+      }), [])
+      if (!state.visible || state.leader !== idRef.current) return null
+      return h(DropSurface, { half: state.half, t: makeT() })
     }
 
     return {
@@ -425,7 +355,7 @@ window.__ModuleLoader__.load({
           name: 'conversation.input.overlay',
           id: 'video-channel-drop',
           order: 40,
-        }, VideoDropChooser))
+        }, VideoDropSurface))
       },
     }
   },

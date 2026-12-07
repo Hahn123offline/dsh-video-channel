@@ -21,6 +21,7 @@ async function loadBundle() {
     useCallback: (callback) => callback,
     useEffect: () => undefined,
   }
+  const ReactDOM = { createPortal: () => null }
   const sandbox = {
     window: {
       __ModuleLoader__: { load: (options) => { loaded.push(options) } },
@@ -33,7 +34,7 @@ async function loadBundle() {
     console,
   }
   vm.runInNewContext(source, sandbox, { filename: 'client.js' })
-  return { loaded, sandbox, React }
+  return { loaded, sandbox, React, ReactDOM }
 }
 
 test('the client bundle registers one factory whose id is the package name', async () => {
@@ -46,11 +47,12 @@ test('the client bundle registers one factory whose id is the package name', asy
   assert.equal(typeof pkg.dsh.client.immediately, 'boolean')
 })
 
-test('the client module registers the drop chooser in the composer overlay slot', async () => {
+test('the client module registers the drop surface in the composer overlay slot', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
-  const { loaded, React } = await loadBundle()
+  const { loaded, React, ReactDOM } = await loadBundle()
   const module = loaded[0].factory((name) => {
     if (name === 'react') return React
+    if (name === 'react-dom') return ReactDOM
     throw new Error(`unexpected require: ${name}`)
   })
   assert.equal(module.name, pkg.name)

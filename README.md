@@ -24,8 +24,8 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-video-channel
 要求 DSH `>=0.2.2-rc.5 <0.3.0`（`engines.dsh`），Node ≥ 20。尚未发布 npm。
 
 **确认版本**：插件启动时打印
-`[video-channel] v0.2.0 loaded (mode=…, mentions=…, maxFrames=…, …)`，并往 JSONL 日志写一条
-`{"kind":"startup","version":"0.2.0",…}`。升级后版本号没变 = 还是旧代码（没重启，或装到了
+`[video-channel] v0.3.0 loaded (mode=…, mentions=…, maxFrames=…, …)`，并往 JSONL 日志写一条
+`{"kind":"startup","version":"0.3.0",…}`。升级后版本号没变 = 还是旧代码（没重启，或装到了
 另一个 profile）。
 
 ## 配置
@@ -81,6 +81,24 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-video-channel
 
 端点必须真的接受 `video_url`（llama.cpp + 视频 mmproj，或 Basalt，已在 Basalt 0.7.0 实测）。
 
+## 拖视频时选用途（client 侧体验，不影响契约）
+
+在这个 DSH 版本里，Desktop 拖入非图片文件会变成 `@相对路径` 引用（不是附件），「拖视频」
+和「引用一个视频文件」是同一个手势。插件带一个 client 半部：拖入视频后，在输入框上方弹出
+选择框，显示**首帧预览**，并让你选：
+
+- **@提到**：往输入框插入 `@"绝对路径"` 文本。文件保持「路径引用」语义——`mentions: "off"`
+  （默认）时 Host 半部不会把它变成视频，模型按普通文件处理。
+- **传视频**：把同一个 File 去掉本机路径后重新投喂给官方 drop 流程 → 走附件上传 →
+  Host 半部再按契约决定是否改成 `video_url`。
+
+不选（Esc / 取消 / 拖别的文件）就恢复官方行为；非视频拖拽和 drop 完全不接管。
+
+限制（都是有意为之）：只在持有输入框的那个 composer 上生效；选择框用
+`conversation.input.overlay` 槽位渲染，DSH 若改动 composer 的 DOM 结构，选择框可能不出现
+（此时一切回退到官方行为，不会丢文件）；没有路径的浏览器环境里「@提到」自动禁用；
+「传视频」复用的官方 drop 入口若被自定义 composer 替换，会提示改用 `+` 按钮。
+
 ## 长视频 recipe（Basalt 引擎，非默认）
 
 这些是**端点侧**的策略，按需写进 settings，而不是插件的默认行为：
@@ -115,6 +133,8 @@ JSONL 日志（`logFile`）里的 kind：
   不是传输通道的；做了就会给用户「模型看懂了整段」的错觉。
 - **不发送采样策略**（`maxFrames`/`fps` 默认关）。
 - **不为非视频端点做降级**：不改写、不注入说明。
+- **不替换官方 UI**：不接管附件栏、不改 DSH 核心；client 半部只往已分配的槽位里加一个选择框，
+  官方组件和样式都不动。
 - **不改 baseURL/隧道/协议**，只做 OpenAI chat-completions 上的一个 part。
 
 判断标准：任何改动如果无法用「序列化 + 事实说明」解释，就不进这个仓库。
@@ -127,11 +147,12 @@ JSONL 日志（`logFile`）里的 kind：
 
 ## 已验证（2026-12-07）
 
-- `node --test`：27 个用例全绿——fetch 模式（附件改写、`mentions=auto` 下的 `@` 路径与
+- `node --test`：29 个用例全绿——fetch 模式（附件改写、`mentions=auto` 下的 `@` 路径与
   带空格引号路径、`@` 默认原样保留、不可附加的视频留下说明、非视频句柄放行、非视频端点
   零改写零注入、restore、mode 校验、事实性说明、版本自检）、MP4 时长探测、proxy 模式
   （附件改写、`@` 相对 cwd 解析、assistant 消息不改写、超限/哈希不匹配降级为文本说明、
-  模型 allowlist、`GET /v1/models` 透传、无匹配时 no-op）。
+  模型 allowlist、`GET /v1/models` 透传、无匹配时 no-op）、client bundle（factory id 等于
+  包名、在 `conversation.input.overlay` 注册选择框）。
 - **远程机修复（0.1.1）**：raw body 是 JSON 转义的，旧预过滤器在原始字符串上匹配 `@"…"`，
   `@\"…\"` 漏掉引号分支、无引号分支又在第一个空格处截断——带空格的路径整条被跳过，模型
   只看到文件路径。现在预过滤只做廉价信号（`@` + 视频扩展名），真正判断在解码后的文本上。

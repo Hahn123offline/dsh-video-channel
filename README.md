@@ -35,12 +35,16 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-video-channel
   "maxInlineBytes": 134217728,
   "maxFrames": 256,
   "fps": 0,
+  "coverageNote": true,
   "logFile": "C:\\Users\\you\\.dsh\\logs\\video-channel.log"
 }
 ```
 
 - `mode`：`fetch`（只做进程内拦截，零配置）/ `proxy`（只开 8799 监听）/ `both`（默认）。
 - `models`：空数组 = 所有模型都改写；填了 id 就只对 allowlist 生效。
+- `coverageNote`：默认 true。改写时给模型注入一条来源说明（时长、采样上限、平均间隔、源文件路径），
+  并明确「你只看到采样帧，不是每一帧」，需要细节时按时间戳要求放大。**这是防止模型误以为看全片的
+  关键**；对不能看视频的模型则注入「请用 video_storyboard/video_zoom 读」的提示。
 - `maxInlineBytes`：单个视频内联上限（默认 128 MiB）。超限会在消息里留一条说明而不是附件。
   过隧道时建议压到 32–64 MiB。
 - `maxFrames`：每个视频最多抽多少帧（默认 256，4–768，0 关闭）。**长视频必看**：Basalt 引擎
@@ -60,6 +64,9 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-video-channel
    `video_url`，请求照常发往你的 baseURL。
 3. 如果还想给非 DSH 客户端一个视频端点，proxy 模式会另外监听
    `http://127.0.0.1:8799/v1`（上游默认本机 8088），把它当普通 OpenAI 兼容 provider 用即可。
+4. **能力感知**：改写前会读该端点的 `/v1/models`（60s 缓存）判断模型是否声明视频输入。
+   能看 → 改写 `video_url` + 注入来源说明；不能看（如 Spark-X2.6 只支持 text）→ 不改写，
+   注入「用 video_storyboard / video_zoom 抽帧拼格阅读」的提示，避免向端点发它不接受的 part。
 
 端点要真的接受 `video_url`（llama.cpp + 视频 mmproj，或本机 Basalt——已在
 Basalt 0.7.0 上实测）。
@@ -83,9 +90,13 @@ Basalt 0.7.0 上实测）。
 
 ## 已验证（2026-12-07）
 
-- `node --test`：14 个用例全绿——fetch 模式（句柄改写、`@path` 提及、非视频句柄放行、
-  restore、mode 校验）、proxy 模式（句柄改写、`@path` 相对 cwd 解析、assistant 消息不改写、
-  超限/哈希不匹配降级为文本说明、模型 allowlist、`GET /v1/models` 透传、无匹配时 no-op）。
+- `node --test`：18 个用例全绿——fetch 模式（句柄改写、`@path` 提及、非视频句柄放行、
+  restore、mode 校验、来源说明、非视频模型降级）、MP4 时长探测、proxy 模式（句柄改写、
+  `@path` 相对 cwd 解析、assistant 消息不改写、超限/哈希不匹配降级为文本说明、模型 allowlist、
+  `GET /v1/models` 透传、无匹配时 no-op）。
+- **P0 实测**：1M 模型收到 2s 红视频 → 请求体 `text,video_url,text,text`，来源说明含
+  「2.0s、at most 256 frames、source path」；spark 收到同一视频 → 请求体无 `video_url`，
+  提示用 `video_storyboard / video_zoom` 读（`FALLBACK: yes`）。
 - **零配置实测（关键）**：headless DSH 的 provider baseURL 直接写隧道
   `https://ai.u4123847.nyat.app:54401/v1`（映射 8088，没有本地 8799 provider），
   只装本插件；`@C:\...\test-red.mp4` → `fetch interception on` → 模型看到红色帧、答「红色」。

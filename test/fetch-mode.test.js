@@ -42,16 +42,16 @@ test('zero-config mode rewrites a chat-completions body naming a local video', a
       body,
     })
     assert.equal(response.status, 200)
-    assert.equal(calls.length, 1)
-    const sent = JSON.parse(calls[0].init.body)
+    const chatCall = calls.find((call) => call.init?.body !== undefined)
+    assert.ok(chatCall, 'chat request reached the transport')
+    const sent = JSON.parse(chatCall.init.body)
     const parts = sent.messages[0].content
     assert.ok(Array.isArray(parts))
     const video = parts.find((part) => part.type === 'video_url')
     assert.ok(video, 'video_url part present')
     assert.equal(video.max_frames, 128)
-    assert.ok(!calls[0].init.body.includes('verbatim read-only copy saved at'))
+    assert.ok(!chatCall.init.body.includes('verbatim read-only copy saved at'))
     restore()
-    assert.equal(globalThis.fetch, calls[0] ? globalThis.fetch : globalThis.fetch)
   } finally {
     globalThis.fetch = realFetch
   }
@@ -108,6 +108,57 @@ test('an @path mention of a local video triggers rewriting too', async () => {
     const user = sent.messages.find((message) => message.role === 'user')
     assert.ok(Array.isArray(user.content))
     assert.ok(user.content.some((part) => part.type === 'video_url'))
+    restore()
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('the rewritten request carries a provenance note about sampling', async () => {
+  const { file, sha } = await fixture()
+  const realFetch = globalThis.fetch
+  try {
+    const calls = captureFetch()
+    const restore = installFetchInterceptor(normalizeSettings({ maxFrames: 128 }, {}))
+    await globalThis.fetch('https://gateway.test/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: handleText(file, sha) }] }),
+    })
+    const parts = JSON.parse(calls[0].init.body).messages[0].content
+    const note = parts.find((part) => part.type === 'text' && part.text.includes('You do NOT see every frame'))
+    assert.ok(note, 'coverage note present')
+    assert.match(note.text, /at most 128 frames/)
+    assert.match(note.text, /source path/)
+    restore()
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('a model whose listing lacks video gets a storyboard hint instead of video_url', async () => {
+  const { file, sha } = await fixture()
+  const realFetch = globalThis.fetch
+  try {
+    const calls = []
+    globalThis.fetch = async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'm', architecture: { input_modalities: ['text'] } }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      calls.push({ input, init })
+      return new Response('ok')
+    }
+    const restore = installFetchInterceptor(normalizeSettings({}, {}))
+    await globalThis.fetch('https://no-video.test/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: handleText(file, sha) }] }),
+    })
+    const parts = JSON.parse(calls[0].init.body).messages[0].content
+    assert.equal(JSON.stringify(parts).includes('"type":"video_url"'), false)
+    assert.match(JSON.stringify(parts), /video_storyboard/)
     restore()
   } finally {
     globalThis.fetch = realFetch

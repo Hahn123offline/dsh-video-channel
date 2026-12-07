@@ -86,6 +86,9 @@ export function normalizeSettings(raw = {}, env = process.env) {
     // picture, so <=256 frames is safe); 0 disables the hint.
     maxFrames: Number(env.DVC_MAX_FRAMES ?? raw.maxFrames ?? 256),
     fps: Number(env.DVC_FPS ?? raw.fps ?? 0),
+    // Inject a provenance note: duration/frame coverage and the source path, so
+    // the model knows it sees sampled frames and can ask for a zoomed read.
+    coverageNote: env.DVC_COVERAGE_NOTE === '0' ? false : raw.coverageNote !== false,
     extensions: { ...VIDEO_EXTENSIONS, ...(raw.extensions ?? {}) },
     logFile: raw.logFile ?? null,
   }
@@ -134,6 +137,47 @@ function findCwd(messages) {
   return undefined
 }
 
+/**
+ * Best-effort duration for MP4/MOV (mvhd box), so the injected note can tell
+ * the model how much of the timeline one sampled frame covers. No ffprobe.
+ */
+export async function probeDurationSeconds(path) {
+  if (!['.mp4', '.m4v', '.mov'].includes(extname(path).toLowerCase())) return undefined
+  let handle
+  try {
+    handle = await fsp.open(path, 'r')
+    const size = (await handle.stat()).size
+    const readBox = async (offset, length) => {
+      const buffer = Buffer.alloc(length)
+      await handle.read(buffer, 0, length, offset)
+      return buffer
+    }
+    const window = 4 * 1024 * 1024
+    const headLen = Math.min(size, window)
+    let buffer = await readBox(0, headLen)
+    let index = buffer.indexOf('mvhd')
+    if (index < 0 && size > headLen) {
+      const tailLen = Math.min(size - headLen, window)
+      buffer = await readBox(size - tailLen, tailLen)
+      index = buffer.indexOf('mvhd')
+    }
+    if (index < 0 || index + 32 > buffer.length) return undefined
+    // `index` points at the box TYPE (`mvhd`); the box starts 4 bytes earlier.
+    if (buffer[index + 4] === 1) {
+      const timescale = buffer.readUInt32BE(index + 24)
+      const duration = Number(buffer.readBigUInt64BE(index + 28))
+      return timescale > 0 && duration > 0 ? duration / timescale : undefined
+    }
+    const timescale = buffer.readUInt32BE(index + 16)
+    const duration = buffer.readUInt32BE(index + 20)
+    return timescale > 0 && duration > 0 ? duration / timescale : undefined
+  } catch {
+    return undefined
+  } finally {
+    await handle?.close().catch(() => {})
+  }
+}
+
 async function videoPartFor(spec, settings, verifyIdentity) {
   const path = spec.path
   if (typeof path !== 'string' || path.length === 0) return { text: '[video attachment omitted: no path]' }
@@ -170,10 +214,11 @@ async function videoPartFor(spec, settings, verifyIdentity) {
   const hint = {}
   if (settings.maxFrames > 0) hint.max_frames = settings.maxFrames
   if (settings.fps > 0) hint.fps = settings.fps
-  return { part: { type: 'video_url', video_url: { url: `data:${mime};base64,${bytes.toString('base64')}` }, ...hint } }
+  const media = { name: label, path, bytes: bytes.length, durationSec: await probeDurationSeconds(path) }
+  return { part: { type: 'video_url', video_url: { url: `data:${mime};base64,${bytes.toString('base64')}` }, ...hint }, media }
 }
 
-async function rewriteMentionSegment(segment, info, settings) {
+async function rewriteMentionSegment(segment, info, settings, options, media) {
   const parts = []
   let changed = false
   let last = 0
@@ -187,11 +232,21 @@ async function rewriteMentionSegment(segment, info, settings) {
     else if (info.cwd) resolved = resolvePath(info.cwd, candidate)
     else resolved = undefined
     if (resolved === undefined || settings.extensions[extname(resolved).toLowerCase()] === undefined) continue
+    if (options.videoCapable === false) {
+      media.push({ name: candidate, path: resolved })
+      const before = segment.slice(last, match.index)
+      if (before.length > 0) parts.push({ type: 'text', text: before })
+      parts.push({ type: 'text', text: match[0] })
+      last = match.index + match[0].length
+      changed = true
+      continue
+    }
     const result = await videoPartFor({ path: resolved, name: candidate }, settings, false)
     if (result.part === undefined) continue
     const before = segment.slice(last, match.index)
     if (before.length > 0) parts.push({ type: 'text', text: before })
     parts.push(result.part)
+    if (result.media !== undefined) media.push(result.media)
     last = match.index + match[0].length
     changed = true
   }
@@ -200,14 +255,14 @@ async function rewriteMentionSegment(segment, info, settings) {
   return { parts, changed }
 }
 
-async function rewriteContent(text, info, settings) {
+async function rewriteContent(text, info, settings, options, media) {
   const parts = []
   let changed = false
   let last = 0
   const re = new RegExp(FILE_HANDLE.source, 'g')
   let match
   while ((match = re.exec(text)) !== null) {
-    const segment = await rewriteMentionSegment(text.slice(last, match.index), info, settings)
+    const segment = await rewriteMentionSegment(text.slice(last, match.index), info, settings, options, media)
     if (segment.changed) changed = true
     parts.push(...segment.parts)
     const spec = {
@@ -216,55 +271,82 @@ async function rewriteContent(text, info, settings) {
       sha: match[3],
       path: unquoted(match[4]),
     }
-    const result = await videoPartFor(spec, settings, true)
-    if (result.part !== undefined) {
-      parts.push(result.part)
-      changed = true
-    } else if (settings.extensions[extname(spec.path).toLowerCase()] !== undefined) {
-      // A declared video handle we could not attach: leave a visible note in its
-      // place so the model knows a file was dropped, and the user sees why.
-      parts.push({ type: 'text', text: result.text })
+    if (options.videoCapable === false && settings.extensions[extname(spec.path).toLowerCase()] !== undefined) {
+      media.push({ name: spec.name, path: spec.path })
+      parts.push({ type: 'text', text: match[0] })
       changed = true
     } else {
-      // Not a configured video format: keep the original handle text untouched.
-      parts.push({ type: 'text', text: match[0] })
+      const result = await videoPartFor(spec, settings, true)
+      if (result.part !== undefined) {
+        parts.push(result.part)
+        if (result.media !== undefined) media.push(result.media)
+        changed = true
+      } else if (settings.extensions[extname(spec.path).toLowerCase()] !== undefined) {
+        // A declared video handle we could not attach: leave a visible note in its
+        // place so the model knows a file was dropped, and the user sees why.
+        parts.push({ type: 'text', text: result.text })
+        changed = true
+      } else {
+        // Not a configured video format: keep the original handle text untouched.
+        parts.push({ type: 'text', text: match[0] })
+      }
     }
     last = match.index + match[0].length
   }
-  const tail = await rewriteMentionSegment(text.slice(last), info, settings)
+  const tail = await rewriteMentionSegment(text.slice(last), info, settings, options, media)
   if (tail.changed) changed = true
   parts.push(...tail.parts)
   if (!changed) return { parts: [{ type: 'text', text }], changed: false }
   return { parts: parts.filter((part) => part.type !== 'text' || part.text.length > 0), changed: true }
 }
 
-function appendHint(message) {
-  if (message === undefined) return
+function coverageNote(media, settings, videoCapable) {
+  if (settings.coverageNote === false || media.length === 0) return undefined
+  if (videoCapable === false) {
+    const paths = [...new Set(media.map((item) => item.path))].join(', ')
+    return `[Video note: this model cannot see video natively. Video file(s): ${paths}. Read them with the video_storyboard tool (video_storyboard / video_zoom), which samples frames into a timestamped grid; when the video has speech use ASR/transcript. Do not claim to have watched the video directly.]`
+  }
+  const lines = media.map((item) => {
+    const duration = item.durationSec ? `${item.durationSec.toFixed(1)}s` : 'duration unknown'
+    const frames = settings.maxFrames > 0 ? `at most ${settings.maxFrames} frames` : 'engine-default frames'
+    const interval = item.durationSec && settings.maxFrames > 0 ? ` (~1 frame every ${(item.durationSec / settings.maxFrames).toFixed(2)}s)` : ''
+    return `${item.name ?? item.path} (${duration}, ${frames}${interval}), source path ${item.path}`
+  })
+  return `[Video input note: ${lines.join('; ')}. ${MEDIA_HINT} You do NOT see every frame; if you need detail at a specific time, state the timestamp and ask for a zoomed read (video_storyboard / video_zoom, or ffmpeg frame extraction on the source path).]`
+}
+
+function appendNote(message, note) {
+  if (message === undefined || note === undefined) return
   const content = message.content
   if (typeof content === 'string') {
-    message.content = [{ type: 'text', text: content }, { type: 'text', text: MEDIA_HINT }]
+    message.content = [{ type: 'text', text: content }, { type: 'text', text: note }]
     return
   }
-  if (Array.isArray(content)) content.push({ type: 'text', text: MEDIA_HINT })
+  if (Array.isArray(content)) content.push({ type: 'text', text: note })
 }
 
 /**
  * Rewrite one parsed chat-completions body in place.
- * @returns {Promise<{changed: boolean, request: any}>}
+ * @param {any} request parsed chat-completions body
+ * @param {any} settings normalized plugin settings
+ * @param {{videoCapable?: boolean}} options capability of the target model
+ * @returns {Promise<{changed: boolean, request: any, media: any[], videoCapable: boolean}>}
  */
-export async function rewriteRequestBody(request, settings) {
+export async function rewriteRequestBody(request, settings, options = {}) {
   const messages = request?.messages
-  if (!Array.isArray(messages)) return { changed: false, request }
+  if (!Array.isArray(messages)) return { changed: false, request, media: [], videoCapable: true }
   if (settings.models.length > 0 && !settings.models.includes(String(request.model))) {
-    return { changed: false, request }
+    return { changed: false, request, media: [], videoCapable: true }
   }
+  const effective = { videoCapable: options.videoCapable !== false }
   const info = { cwd: findCwd(messages) }
+  const media = []
   let changed = false
   for (const message of messages) {
     if (message?.role !== 'user') continue
     const content = message.content
     if (typeof content === 'string') {
-      const result = await rewriteContent(content, info, settings)
+      const result = await rewriteContent(content, info, settings, effective, media)
       if (!result.changed) continue
       message.content = result.parts.length === 1 && result.parts[0].type === 'text' ? result.parts[0].text : result.parts
       changed = true
@@ -272,7 +354,7 @@ export async function rewriteRequestBody(request, settings) {
       const next = []
       for (const part of content) {
         if (part?.type === 'text' && typeof part.text === 'string') {
-          const result = await rewriteContent(part.text, info, settings)
+          const result = await rewriteContent(part.text, info, settings, effective, media)
           if (result.changed) {
             next.push(...result.parts)
             changed = true
@@ -281,13 +363,15 @@ export async function rewriteRequestBody(request, settings) {
         }
         next.push(part)
       }
-      if (changed) message.content = next
+      message.content = next
     }
   }
-  if (!changed) return { changed: false, request }
+  if (!changed && media.length === 0) {
+    return { changed: false, request, media, videoCapable: effective.videoCapable }
+  }
   const lastUser = [...messages].reverse().find((message) => message?.role === 'user')
-  appendHint(lastUser)
-  return { changed: true, request }
+  appendNote(lastUser, coverageNote(media, settings, effective.videoCapable))
+  return { changed: true, request, media, videoCapable: effective.videoCapable }
 }
 
 function mediaSummary(request) {
@@ -390,10 +474,17 @@ async function handleRequest(req, res, settings, upstream) {
   if (isChatCompletions(req) && body.length > 0) {
     try {
       const request = JSON.parse(body.toString('utf8'))
-      const result = await rewriteRequestBody(request, settings)
+      const chatUrl = new URL(req.url ?? '/', upstream).href
+      const videoCapable = await modelAcceptsVideo(fetch, chatUrl, req.headers, request.model, settings)
+      const result = await rewriteRequestBody(request, settings, { videoCapable })
       if (result.changed) {
         outbound = Buffer.from(JSON.stringify(result.request))
-        await logEvent(settings, { kind: 'request', model: request.model, media: mediaSummary(result.request) })
+        await logEvent(settings, {
+          kind: 'request',
+          model: request.model,
+          videoCapable,
+          media: result.media.map((item) => ({ name: item.name, bytes: item.bytes, durationSec: item.durationSec, path: item.path })),
+        })
       }
     } catch {
       /* unparseable bodies are forwarded untouched */
@@ -439,6 +530,54 @@ function looksLikeVideoBody(body, settings) {
 }
 
 /**
+ * Whether the target model advertises native video input. Cached per endpoint
+ * for 60s; unknown (probe failed / model absent) means "assume yes" so the
+ * helper never degrades a working endpoint on a transient error.
+ */
+const capabilityCache = new Map()
+
+function headerObject(headers) {
+  if (headers === undefined || headers === null) return {}
+  if (typeof headers.forEach === 'function' && typeof headers.get === 'function') {
+    const out = {}
+    headers.forEach((value, name) => {
+      out[name] = value
+    })
+    return out
+  }
+  return { ...headers }
+}
+
+async function modelAcceptsVideo(fetchImpl, chatUrl, headers, model, settings) {
+  if (settings.models.length > 0) return settings.models.includes(String(model))
+  try {
+    const modelsUrl = String(chatUrl).replace(/\/chat\/completions(?:\?.*)?$/, '/models')
+    if (modelsUrl === chatUrl) return true
+    const now = Date.now()
+    let entry = capabilityCache.get(modelsUrl)
+    if (entry === undefined || now - entry.at > 60000) {
+      const wanted = {}
+      for (const [name, value] of Object.entries(headerObject(headers))) {
+        if (/^(authorization|x-api-key|anthropic-version)$/i.test(name) && typeof value === 'string') wanted[name] = value
+      }
+      const response = await fetchImpl(modelsUrl, { headers: { accept: 'application/json', ...wanted } })
+      if (!response.ok) return true
+      entry = { at: now, listing: await response.json() }
+      capabilityCache.set(modelsUrl, entry)
+    }
+    const found = (entry.listing?.data ?? []).find((candidate) => String(candidate?.id) === String(model))
+    if (found === undefined) return true
+    const modalities = found.architecture?.input_modalities
+    if (Array.isArray(modalities)) return modalities.includes('video')
+    if (found.capabilities?.video === true) return true
+    if (found.meta?.llamaswap?.video === true) return true
+    return false
+  } catch {
+    return true
+  }
+}
+
+/**
  * Zero-config mode: wrap globalThis.fetch inside the DSH host process. Only a
  * POST to an OpenAI chat-completions URL whose body names a local video file is
  * rewritten; every other request (and every response) passes through untouched.
@@ -473,10 +612,17 @@ export function installFetchInterceptor(settings) {
         looksLikeVideoBody(init.body, settings)
       ) {
         const request = JSON.parse(init.body)
-        const result = await rewriteRequestBody(request, settings)
+        const videoCapable = await modelAcceptsVideo(original, url, init.headers, request.model, settings)
+        const result = await rewriteRequestBody(request, settings, { videoCapable })
         if (result.changed) {
           nextInit = { ...init, body: JSON.stringify(result.request) }
-          void logEvent(settings, { kind: 'fetch-rewrite', url, model: request.model, media: mediaSummary(result.request) })
+          void logEvent(settings, {
+            kind: 'fetch-rewrite',
+            url,
+            model: request.model,
+            videoCapable,
+            media: result.media.map((item) => ({ name: item.name, bytes: item.bytes, durationSec: item.durationSec, path: item.path })),
+          })
         }
       }
     } catch {
@@ -521,4 +667,5 @@ export async function apply(ctx) {
     }
   }
 }
+
 

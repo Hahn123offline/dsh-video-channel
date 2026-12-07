@@ -27,7 +27,7 @@ async function fakeUpstream() {
       seen.push({ method: req.method, url: req.url, body })
       if (req.url === '/v1/models') {
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ data: [{ id: 'qwen4-35b-a3b-basalt', owned_by: 'llama-swap' }] }))
+        res.end(JSON.stringify({ data: [{ id: 'qwen4-35b-a3b-basalt', owned_by: 'llama-swap', architecture: { input_modalities: ['text', 'image', 'video'] } }] }))
         return
       }
       res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -44,6 +44,11 @@ async function startChannel(upstream, overrides = {}) {
   const server = createProxy(settings)
   const address = await listen(server, settings)
   return { settings, server, port: address.port }
+}
+
+function chatCall(seen) {
+  const call = seen.find((entry) => entry.method === 'POST' && entry.url === '/v1/chat/completions')
+  return call ?? seen[0]
 }
 
 function handleText(file, sha) {
@@ -67,7 +72,7 @@ test('file handle is rewritten into a video_url part and the response streams th
     const text = await response.text()
     assert.match(text, /OK/)
     assert.match(text, /\[DONE\]/)
-    const sent = JSON.parse(upstream.seen[0].body)
+    const sent = JSON.parse(chatCall(upstream.seen).body)
     const parts = sent.messages[0].content
     assert.ok(Array.isArray(parts))
     const video = parts.find((part) => part.type === 'video_url')
@@ -77,7 +82,7 @@ test('file handle is rewritten into a video_url part and the response streams th
     assert.equal(Buffer.from(video.video_url.url.split(',')[1], 'base64').toString('utf8'), SAMPLE.toString('utf8'))
     assert.ok(!JSON.stringify(sent).includes('verbatim read-only copy saved at'), 'handle text is gone')
     assert.ok(parts.some((part) => part.type === 'text' && /Native video is attached directly/.test(part.text)))
-    assert.equal(upstream.seen[0].method, 'POST')
+    assert.equal(chatCall(upstream.seen).method, 'POST')
   } finally {
     channel.server.close()
     upstream.server.close()
@@ -100,7 +105,7 @@ test('@path mention resolves against the working directory', async () => {
         ],
       }),
     })
-    const sent = JSON.parse(upstream.seen[0].body)
+    const sent = JSON.parse(chatCall(upstream.seen).body)
     const user = sent.messages.find((message) => message.role === 'user')
     const parts = user.content
     assert.ok(Array.isArray(parts))
@@ -129,7 +134,7 @@ test('assistant messages and non-video mentions are untouched', async () => {
         ],
       }),
     })
-    const sent = JSON.parse(upstream.seen[0].body)
+    const sent = JSON.parse(chatCall(upstream.seen).body)
     assert.equal(typeof sent.messages[0].content, 'string')
     assert.match(sent.messages[0].content, /@notes\.txt/)
     assert.match(sent.messages[1].content, /verbatim read-only copy saved at/)
@@ -149,10 +154,10 @@ test('a file over the inline limit becomes a text note, not a part', async () =>
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: handleText(file, sha) }] }),
     })
-    const sent = JSON.parse(upstream.seen[0].body)
-    assert.equal(sent.messages[0].content[0].type, 'text')
-    assert.match(sent.messages[0].content[0].text, /exceeds the/)
-    assert.ok(!JSON.stringify(sent).includes('"type":"video_url"'))
+    const sent = JSON.parse(chatCall(upstream.seen).body)
+    const text = typeof sent.messages[0].content === 'string' ? sent.messages[0].content : JSON.stringify(sent.messages[0].content)
+    assert.match(text, /exceeds the/)
+    assert.ok(!text.includes('"type":"video_url"'))
   } finally {
     channel.server.close()
     upstream.server.close()
@@ -169,7 +174,7 @@ test('sha256 mismatch is refused', async () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: handleText(file, 'deadbeef') }] }),
     })
-    const sent = JSON.parse(upstream.seen[0].body)
+    const sent = JSON.parse(chatCall(upstream.seen).body)
     assert.match(JSON.stringify(sent), /sha256 mismatch/)
     assert.ok(!JSON.stringify(sent).includes('"type":"video_url"'))
   } finally {
@@ -188,7 +193,7 @@ test('the model allowlist disables rewriting for other models', async () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'other', messages: [{ role: 'user', content: handleText(file, sha) }] }),
     })
-    const sent = JSON.parse(upstream.seen[0].body)
+    const sent = JSON.parse(chatCall(upstream.seen).body)
     assert.equal(typeof sent.messages[0].content, 'string')
     assert.match(sent.messages[0].content, /verbatim read-only copy saved at/)
   } finally {
@@ -217,3 +222,4 @@ test('rewriteRequestBody is a no-op when nothing matches', async () => {
   assert.equal(result.changed, false)
   assert.equal(result.request.messages[0].content, 'plain question')
 })
+

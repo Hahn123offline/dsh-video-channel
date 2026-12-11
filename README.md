@@ -24,8 +24,8 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-video-channel
 要求 DSH `>=0.2.2-rc.5 <0.3.0`（`engines.dsh`），Node ≥ 20。尚未发布 npm。
 
 **确认版本**：插件启动时打印
-`[video-channel] v0.4.0 loaded (mode=…, mentions=…, maxFrames=…, …)`，并往 JSONL 日志写一条
-`{"kind":"startup","version":"0.4.0",…}`。升级后版本号没变 = 还是旧代码（没重启，或装到了
+`[video-channel] v0.4.1 loaded (mode=…, mentions=…, resend=…, maxFrames=…, …)`，并往 JSONL 日志写一条
+`{"kind":"startup","version":"0.4.1","resend":"once",…}`。升级后版本号没变 = 还是旧代码（没重启，或装到了
 另一个 profile）。
 
 ## 配置
@@ -44,6 +44,7 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-video-channel
   "maxFrames": 0,
   "fps": 0,
   "mentions": "off",
+  "resend": "once",
   "coverageNote": true,
   "logFile": "C:\\Users\\you\\.dsh\\logs\\video-channel.log"
 }
@@ -53,6 +54,10 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-video-channel
 - `mentions`：**默认 `off`**。`@路径` 是「我在提到这个文件」，不是「给我看这个视频」；
   默认只改写附件（拖拽/上传），`@` 原样留给模型当路径用。想用 `@` 直接发视频就设 `auto`
   （支持 DSH 的 `@"带 空格.mp4"` 引号写法；无法附加时会在原位置留可见说明）。
+- `resend`：**默认 `once`**。chat-completions 是无状态的，每个模型步都会重送整段历史。默认只在
+  「这条带视频的消息后面还没有 assistant/tool 回复」的那一步把它展开成 `video_url`——也就是回答
+  用户的那一步；同一轮后续的模型步、以及之后的轮次，原样保留 DSH 的文件句柄（含源文件路径），
+  不再重传、重解码媒体。`every-step` 恢复旧行为（每一步都发），只给无法自己保持上下文的端点用。
 - `maxFrames` / `fps`：**默认 0 = 不发送任何采样提示**，帧数由端点自己决定。抽多少帧是
   采样策略、不是通道职责；`maxFrames: 256` 这类是特定引擎的 recipe，见下节。
 - `coverageNote`：默认 true。改写时注入一条**事实性**说明（时长、采样、源文件路径、
@@ -64,7 +69,7 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-video-channel
 - `upstream` 仅 proxy 模式用，必须是不含 `/v1` 的根地址。
 
 环境变量 `DVC_MODE` / `DVC_UPSTREAM` / `DVC_HOST` / `DVC_PORT` / `DVC_MODELS` / `DVC_MAX_BYTES` /
-`DVC_MAX_FRAMES` / `DVC_FPS` / `DVC_MENTIONS` 可覆盖，便于测试。
+`DVC_MAX_FRAMES` / `DVC_FPS` / `DVC_MENTIONS` / `DVC_RESEND` 可覆盖，便于测试。
 
 ## 在 DSH 里用
 
@@ -119,7 +124,8 @@ DOM 事件面——DSH 换实现时它可能失效，但失效后一切回退到
 JSONL 日志（`logFile`）里的 kind：
 
 - `startup`——版本、mode、mentions、采样配置：先看这条确认跑的是哪版。
-- `fetch-rewrite` / `request`——真的改写了，附带 media（name/bytes/durationSec/path）。
+- `fetch-rewrite` / `request`——真的改写了，附带 media（name/bytes/durationSec/path）。`resend: once`
+  下每个轮次应当只有一条（该轮第一步），后续模型步不再出现：日志里同一轮连续多条 = 还在旧行为。
 - `skip-unsupported-model`——端点没声明视频输入，请求被原样放过（限流 5 分钟一条）。
 - `gate-miss`——请求里出现 `[File "…"` + 视频扩展名，但没触发改写：通常意味着 DSH 改了
   附件文案，插件需要适配（限流 5 分钟一条）。
@@ -131,6 +137,7 @@ JSONL 日志（`logFile`）里的 kind：
 - **不做本地 ASR、抽帧、转码、把视频降级成 image parts**。这些是视频理解管线的职责，
   不是传输通道的；做了就会给用户「模型看懂了整段」的错觉。
 - **不发送采样策略**（`maxFrames`/`fps` 默认关）。
+- **不重发媒体**：默认 `resend: once`，一段视频在一次对话里只为「回答用户的那一步」展开一次，不做每步重传。
 - **不为非视频端点做降级**：不改写、不注入说明。
 - **不替换官方 UI**：不接管附件栏、不改 DSH 核心；client 半部只往已分配的槽位里加一个投放面，
   官方组件和样式都不动。
@@ -144,9 +151,9 @@ JSONL 日志（`logFile`）里的 kind：
 - 你的端点自己就能把本机文件变成视频输入（例如同机 CLI 客户端）。
 - 你只用托管 API，且网关不接受大 base64 请求体。
 
-## 已验证（2026-12-07）
+## 已验证（2026-12-11 更新）
 
-- `node --test`：29 个用例全绿——fetch 模式（附件改写、`mentions=auto` 下的 `@` 路径与
+- `node --test`：33 个用例全绿——fetch 模式（附件改写、`mentions=auto` 下的 `@` 路径与
   带空格引号路径、`@` 默认原样保留、不可附加的视频留下说明、非视频句柄放行、非视频端点
   零改写零注入、restore、mode 校验、事实性说明、版本自检）、MP4 时长探测、proxy 模式
   （附件改写、`@` 相对 cwd 解析、assistant 消息不改写、超限/哈希不匹配降级为文本说明、
@@ -155,6 +162,13 @@ JSONL 日志（`logFile`）里的 kind：
 - **远程机修复（0.1.1）**：raw body 是 JSON 转义的，旧预过滤器在原始字符串上匹配 `@"…"`，
   `@\"…\"` 漏掉引号分支、无引号分支又在第一个空格处截断——带空格的路径整条被跳过，模型
   只看到文件路径。现在预过滤只做廉价信号（`@` + 视频扩展名），真正判断在解码后的文本上。
+- **每步重发修复（0.4.1，2026-12-11）**：日常使用中一个视频 + 一段话的首轮，模型在轮次内每个
+  模型步都重新收到整段视频，首字延迟随步数爆炸、上下文被视频帧占满。根因不是重复插入：chat-completions
+  是无状态的，DSH 每一步都重送整段历史（含带视频句柄的用户消息），旧代码把**每一个**用户消息里的
+  句柄都展开成 `video_url`，于是每一步都重新 base64 上传、端点每一步重新解码。现在 `resend: once`
+  只展开「后面还没有 assistant/tool 回复」的那条消息（=该轮第一步），其余消息保留句柄和路径；
+  `resend: every-step` 可回退。验证：`node --test` 33 例通过，新增用例覆盖「第一步有视频 / 同轮
+  后续步无视频且句柄保留 / 新一轮再次注入 / 重复改写不叠加」。
 - 真实 Basalt（`qwen4-35b-a3b-basalt-1m`，3 KB 纯红 2 秒 mp4）：非流式 `content: "Red"`，
   `prompt_tokens: 253`；流式 SSE 透传；headless DSH 全链路（DSH → 抓包 → 8088）请求体为
   `text,video_url,text,…`，句柄文本被替换，`data:video/mp4;base64,…` 完整。
@@ -168,7 +182,14 @@ JSONL 日志（`logFile`）里的 kind：
 - 附件句柄的文案是 DSH 内部格式，DSH 改了会 `gate-miss`（日志可见）。
 - 只改写 user 消息；工具结果/assistant 消息里的路径不动。
 - 大视频会显著增大请求体；`maxInlineBytes` 要低于网关/隧道请求体上限。
+- `resend: once`（默认）下，同一轮后续模型步只看到文件句柄和上文，不再有视频帧；模型要逐帧
+  细看时靠上文描述或 `video_storyboard` 这类工具（路径仍在句柄里）。确实需要每步都带媒体的
+  端点用 `resend: every-step`。
 - 没有 client 面板（用 `settings.json`）、没有 audio part。
 - 上游必须从 Host 进程可达；鉴权头、SSE、错误原样透传。
 
 MIT。
+
+
+
+

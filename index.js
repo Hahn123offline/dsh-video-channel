@@ -102,6 +102,16 @@ export function normalizeSettings(raw = {}, env = process.env) {
     // video". Only attachment handles are rewritten by default so the two
     // intents stay distinguishable; `auto` also turns mentions into video input.
     mentions: String(env.DVC_MENTIONS ?? raw.mentions ?? 'off'),
+    // A chat-completions provider is stateless: it receives the whole history on
+    // every model step of a turn. Re-injecting the video on every step made the
+    // endpoint decode (and bill) the same media at each step - an agent turn of
+    // 20 steps sent a 10.7 MB video 20 times, exploding first-token latency.
+    // `once` (default) injects the video only while the message that carries it
+    // has no assistant/tool reply behind it yet, i.e. on the step that answers
+    // the user; later steps get the normal file handle (with the source path).
+    // `every-step` restores the old behaviour for endpoints that cannot keep
+    // context without the media.
+    resend: String(env.DVC_RESEND ?? raw.resend ?? 'once'),
     // Inject a provenance note: duration/frame coverage and the source path, so
     // the model knows it sees sampled frames and can ask for a zoomed read.
     coverageNote: env.DVC_COVERAGE_NOTE === '0' ? false : raw.coverageNote !== false,
@@ -113,6 +123,7 @@ export function normalizeSettings(raw = {}, env = process.env) {
   if (!Number.isFinite(settings.maxFrames) || settings.maxFrames < 4) settings.maxFrames = 0
   if (settings.maxFrames > 768) settings.maxFrames = 768
   if (!['off', 'auto'].includes(settings.mentions)) settings.mentions = 'off'
+  if (!['once', 'every-step'].includes(settings.resend)) settings.resend = 'once'
   if (!Number.isFinite(settings.fps) || settings.fps < 0) settings.fps = 0
   if (settings.fps > 60) settings.fps = 60
   return settings
@@ -352,36 +363,56 @@ export async function rewriteRequestBody(request, settings, options = {}) {
   }
   const info = { cwd: findCwd(messages) }
   const media = []
+  // A chat-completions body carries the whole history on every model step. A
+  // message's turn is still "open" when no assistant/tool reply sits behind it
+  // yet: that is the first (and, with retries, the repeated) request after the
+  // user sent it. With `resend: once` only open messages are expanded into
+  // video parts; the rest keep DSH's file handle verbatim, so later steps of
+  // the same turn (and later turns) neither re-upload nor re-decode the media.
+  const open = new Array(messages.length)
+  let replied = false
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    open[index] = !replied
+    const role = messages[index]?.role
+    if (role === 'assistant' || role === 'tool' || role === 'function') replied = true
+  }
+  const injectOpen = settings.resend === 'every-step'
   let changed = false
-  for (const message of messages) {
+  let injected
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]
     if (message?.role !== 'user') continue
+    if (!injectOpen && !open[index]) continue
     const content = message.content
     if (typeof content === 'string') {
       const result = await rewriteContent(content, info, settings, media)
       if (!result.changed) continue
       message.content = result.parts.length === 1 && result.parts[0].type === 'text' ? result.parts[0].text : result.parts
       changed = true
+      injected = message
     } else if (Array.isArray(content)) {
       const next = []
+      let touched = false
       for (const part of content) {
         if (part?.type === 'text' && typeof part.text === 'string') {
           const result = await rewriteContent(part.text, info, settings, media)
           if (result.changed) {
             next.push(...result.parts)
             changed = true
+            touched = true
             continue
           }
         }
         next.push(part)
       }
       message.content = next
+      if (touched) injected = message
     }
   }
   if (!changed && media.length === 0) {
     return { changed: false, request, media, videoCapable: true }
   }
-  const lastUser = [...messages].reverse().find((message) => message?.role === 'user')
-  appendNote(lastUser, coverageNote(media, settings))
+  appendNote(injected, coverageNote(media, settings))
   return { changed: true, request, media, videoCapable: true }
 }
 
@@ -724,10 +755,11 @@ export async function apply(ctx) {
   const settings = await loadSettings()
   const disposers = []
   console.log(
-    '[video-channel] v%s loaded (mode=%s, mentions=%s, maxFrames=%s, fps=%s, maxInlineBytes=%s)',
+    '[video-channel] v%s loaded (mode=%s, mentions=%s, resend=%s, maxFrames=%s, fps=%s, maxInlineBytes=%s)',
     VERSION,
     settings.mode,
     settings.mentions,
+    settings.resend,
     settings.maxFrames,
     settings.fps === 0 ? 'auto' : settings.fps,
     settings.maxInlineBytes,
@@ -737,6 +769,7 @@ export async function apply(ctx) {
     version: VERSION,
     mode: settings.mode,
     mentions: settings.mentions,
+    resend: settings.resend,
     upstream: settings.upstream,
     listenPort: settings.listenPort,
     maxInlineBytes: settings.maxInlineBytes,
@@ -770,5 +803,6 @@ export async function apply(ctx) {
     }
   }
 }
+
 
 

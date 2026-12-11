@@ -267,6 +267,7 @@ test('defaults are those of a serialiser, not a sampler', () => {
   assert.equal(defaults.mentions, 'off')
   assert.equal(defaults.maxFrames, 0)
   assert.equal(defaults.fps, 0)
+  assert.equal(defaults.resend, 'once', 'a video is sent once per turn, not on every model step')
   assert.equal(normalizeSettings({ maxFrames: 256 }, {}).maxFrames, 256)
 })
 
@@ -276,5 +277,88 @@ test('the running build reports its own version', async () => {
   assert.match(VERSION, /^\d+\.\d+\.\d+/)
   const pkg = JSON.parse(await fsp.readFile(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(VERSION, pkg.version)
+})
+
+
+function countVideoParts(request) {
+  let count = 0
+  for (const message of request?.messages ?? []) {
+    if (!Array.isArray(message?.content)) continue
+    for (const part of message.content) if (part?.type === 'video_url') count += 1
+  }
+  return count
+}
+
+test('the video is injected only in the step that answers the new user message', async () => {
+  // A stateless provider gets the whole history on every model step. Re-injecting
+  // the media on every step made the endpoint decode the same 10 MB video at each
+  // step of an agent turn (observed as exploding first-token latency and a context
+  // full of video every step). The step that answers the user's new message is the
+  // one whose video-bearing message has no assistant/tool reply behind it yet.
+  const { file, sha } = await fixture()
+  const settings = normalizeSettings({}, {})
+  const openingTurn = [
+    { role: 'user', content: `看看这个视频讲了什么 ${handleText(file, sha)}` },
+    { role: 'user', content: 'Current working directory: "C:\\\\work".' },
+    { role: 'user', content: 'Time sampled while preparing turn 1, step 1: 2026-12-11T23:26:17+08:00.' },
+  ]
+  const laterStep = [
+    ...openingTurn,
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'video_storyboard', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'call_1', content: [{ type: 'text', text: 'storyboard ready' }] },
+    { role: 'user', content: 'Time sampled while preparing turn 1, step 2: 2026-12-11T23:27:00+08:00.' },
+  ]
+
+  const first = await rewriteRequestBody({ model: 'm', messages: structuredClone(openingTurn) }, settings)
+  assert.equal(first.changed, true)
+  assert.equal(countVideoParts(first.request), 1, 'the step that opens the turn carries the video')
+  assert.match(JSON.stringify(first.request), /Video input note/)
+
+  const later = await rewriteRequestBody({ model: 'm', messages: structuredClone(laterStep) }, settings)
+  assert.equal(later.changed, false, 'later steps of the same turn are left untouched')
+  assert.equal(countVideoParts(later.request), 0, 'no video bytes on later steps')
+  assert.match(JSON.stringify(later.request), /verbatim read-only copy saved at/, 'the handle (path) stays')
+})
+
+test('resend: every-step keeps the old behaviour for endpoints that need the media each step', async () => {
+  const { file, sha } = await fixture()
+  const settings = normalizeSettings({ resend: 'every-step' }, {})
+  const laterStep = [
+    { role: 'user', content: handleText(file, sha) },
+    { role: 'assistant', content: 'answered' },
+    { role: 'tool', toolCallId: 'c', content: [{ type: 'text', text: 'r' }] },
+    { role: 'user', content: 'Time sampled while preparing turn 1, step 2: x.' },
+  ]
+  const result = await rewriteRequestBody({ model: 'm', messages: structuredClone(laterStep) }, settings)
+  assert.equal(result.changed, true)
+  assert.equal(countVideoParts(result.request), 1)
+})
+
+test('a video sent in a later turn is injected again', async () => {
+  const { file, sha } = await fixture()
+  const request = {
+    model: 'm',
+    messages: [
+      { role: 'user', content: 'first question' },
+      { role: 'assistant', content: 'first answer' },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'tool output' }] },
+      { role: 'user', content: [{ type: 'text', text: '看另一个 ' }, { type: 'text', text: handleText(file, sha) }] },
+      { role: 'user', content: 'Time sampled while preparing turn 2, step 1: x.' },
+    ],
+  }
+  const result = await rewriteRequestBody(request, normalizeSettings({}, {}))
+  assert.equal(result.changed, true)
+  assert.equal(countVideoParts(result.request), 1)
+})
+
+test('rewriting an already-injected body adds no second video', async () => {
+  const { file, sha } = await fixture()
+  const settings = normalizeSettings({}, {})
+  const request = { model: 'm', messages: [{ role: 'user', content: handleText(file, sha) }] }
+  const once = await rewriteRequestBody(request, settings)
+  assert.equal(countVideoParts(once.request), 1)
+  const twice = await rewriteRequestBody(once.request, settings)
+  assert.equal(countVideoParts(twice.request), 1)
+  assert.equal(twice.changed, false)
 })
 

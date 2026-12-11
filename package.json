@@ -1,6 +1,6 @@
 {
   "name": "dsh-video-channel",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Native video input for DeepSeek Harness: sends attached videos as OpenAI video_url parts when the target model declares video support, plus a drop chooser (mention vs upload) with a first-frame preview. Deliberately only a serialiser — no sampling policy, no ASR, no tool dependencies.",
   "type": "module",
   "main": "./index.js",
@@ -54,3 +54,4 @@
   },
   "license": "MIT"
 }
+
